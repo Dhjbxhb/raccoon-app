@@ -122,3 +122,6 @@ memory/test_credentials.md
 *firebase-adminsdk*.json
 *-firebase-*.json
 serviceAccountKey.json
+/CLAUDE.md
+/CAPACITY_AND_SCALING.md
+/DEPLOYMENT.md

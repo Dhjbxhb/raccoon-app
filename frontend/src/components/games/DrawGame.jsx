@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef, memo } from 'react';
 import { Pen, Eraser, Undo, Trash2, SkipForward, ArrowRight, X, Send } from 'lucide-react';
+import '@/styles/draw-game.css';
 
 /**
  * DrawGame - Premium Real-Time Multiplayer Draw & Guess Game
@@ -172,7 +173,7 @@ const DrawingCanvas = memo(({
         height={600}
         className="w-full h-full bg-white rounded-lg"
         style={{ 
-          touchAction: 'none',
+          touchAction: isDrawer ? 'none' : 'pan-y',
           cursor: isDrawer ? (tool === 'eraser' ? 'cell' : 'crosshair') : 'default'
         }}
         onMouseDown={startDrawing}
@@ -182,6 +183,7 @@ const DrawingCanvas = memo(({
         onTouchStart={startDrawing}
         onTouchMove={draw}
         onTouchEnd={endDrawing}
+        onTouchCancel={endDrawing}
       />
     </div>
   );
@@ -247,7 +249,7 @@ const ToolsPanel = memo(({
             onClick={() => setCurrentColor(color)}
             className={`rounded-2xl border-2 transition-transform hover:scale-105 ${
               currentColor === color ? 'border-purple-300 scale-105 shadow-[0_0_24px_rgba(168,85,247,0.3)]' : 'border-white/15'
-            } ${isMobile ? 'h-14 w-full min-w-0' : 'h-12 w-12 sm:h-14 sm:w-14'}`}
+            } h-12 w-full min-w-0 sm:h-14`}
             style={{ backgroundColor: color }}
             data-testid={`draw-color-${color}`}
           />
@@ -308,10 +310,11 @@ const ChatPanel = memo(({
   hasGuessed
 }) => {
   const [inputValue, setInputValue] = useState('');
-  const messagesEndRef = useRef(null);
+  const messagesRef = useRef(null);
   
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const container = messagesRef.current;
+    if (container) container.scrollTop = container.scrollHeight;
   }, [messages]);
   
   const handleSubmit = (e) => {
@@ -329,7 +332,7 @@ const ChatPanel = memo(({
       </div>
       
       {/* Messages */}
-      <div className="flex-1 overflow-y-auto px-3 py-3 space-y-2">
+      <div ref={messagesRef} className="min-h-0 flex-1 overflow-y-auto break-words px-3 py-3 space-y-2">
         {messages.map((msg, idx) => (
           <div key={idx} className={`${msg.isCorrect ? 'text-center' : ''}`}>
             {msg.isCorrect ? (
@@ -347,7 +350,6 @@ const ChatPanel = memo(({
             )}
           </div>
         ))}
-        <div ref={messagesEndRef} />
       </div>
       
       {/* Input */}
@@ -360,7 +362,7 @@ const ChatPanel = memo(({
               onChange={(e) => setInputValue(e.target.value)}
               placeholder={hasGuessed ? "Waiting for others..." : "Type your guess..."}
               disabled={hasGuessed}
-              className="flex-1 rounded-2xl border border-[#6b38a2] bg-[#12081e] px-3 py-2 text-white text-sm placeholder:text-[#8b67b3] focus:outline-none focus:border-[#b070ff] disabled:opacity-50"
+              className="min-w-0 flex-1 rounded-2xl border border-[#6b38a2] bg-[#12081e] px-3 py-2 text-white text-base placeholder:text-[#8b67b3] focus:outline-none focus:border-[#b070ff] disabled:opacity-50"
               data-testid="draw-guess-input"
             />
             <button
@@ -395,7 +397,7 @@ const PlayerVideoGrid = memo(({
   const partner = players.find(p => p.user_id !== myUserId) || players[1];
   
   return (
-    <div className="flex items-start justify-center gap-3 sm:gap-4">
+    <div className="draw-game-videos flex items-start justify-center gap-3 sm:gap-4">
       {/* My Card */}
       <div className="flex flex-col items-center">
         <div 
@@ -730,7 +732,7 @@ const DrawGame = ({
   
   return (
     <div 
-      className="fixed inset-0 z-50 flex flex-col"
+      className="draw-game-screen fixed inset-0 z-50 flex flex-col"
       style={{ background: 'transparent' }}
       data-testid="draw-game-container"
     >
@@ -764,8 +766,8 @@ const DrawGame = ({
         </div>
       </div>
       
-      {/* Main content - responsive layout, NO SCROLL on mobile */}
-      <div className="relative z-10 flex-1 flex flex-col gap-1.5 sm:gap-4 p-2 sm:p-4 overflow-hidden min-h-0">
+      {/* Content grows naturally; the screen scrolls when it exceeds the viewport. */}
+      <div className="relative z-10 flex flex-col gap-3 sm:gap-4 p-2 sm:p-4">
         <div className={`${isDesktop ? 'mx-auto w-full max-w-[1200px]' : ''} flex-shrink-0 pb-1 sm:pb-3 sm:border-b sm:border-white/5`}>
           <PlayerVideoGrid 
             players={players}
@@ -776,7 +778,7 @@ const DrawGame = ({
           />
         </div>
 
-        <div className={`${isDesktop ? 'mx-auto grid w-full max-w-[1200px] flex-1 min-h-0 grid-cols-[210px_minmax(0,1fr)_280px] gap-4' : 'flex flex-1 flex-col gap-4 overflow-hidden'}`}>
+        <div className={`${isDesktop ? 'mx-auto grid w-full max-w-[1200px] grid-cols-[210px_minmax(0,1fr)_280px] gap-4' : 'flex flex-col gap-4'}`}>
         {isDesktop && (
           <div className="flex min-h-0 flex-col gap-4">
             <div className="rounded-[1.6rem] border border-[#6f38a7] bg-[#140922]/95 p-4 shadow-[0_0_20px_rgba(168,85,247,0.12)]">
@@ -818,7 +820,7 @@ const DrawGame = ({
           </div>
         )}
 
-        <div className="flex-1 flex flex-col gap-1 sm:gap-3 min-w-0 min-h-0">
+        <div className="draw-game-board flex flex-col gap-3 min-w-0">
           {/* Drawing indicator + word — combined row on mobile */}
           <div className="flex flex-wrap items-center justify-center gap-2 flex-shrink-0">
             <span className="rounded-full bg-[#7e38e9] px-3 py-1 sm:px-5 sm:py-1.5 text-white text-xs sm:text-sm shadow-[0_0_24px_rgba(168,85,247,0.3)]">
@@ -871,8 +873,8 @@ const DrawGame = ({
             />
           )}
           
-          {/* Canvas area — fills remaining space, no min-height on mobile */}
-          <div className="flex-1 relative min-h-0 sm:min-h-[320px] rounded-xl sm:rounded-[1.8rem] border border-[#7b43b7] bg-[#1b0d30] p-1.5 sm:p-3 overflow-hidden shadow-[0_30px_80px_rgba(10,8,24,0.35)]">
+          {/* Keep the same canvas proportions on every device. */}
+          <div className="draw-game-canvas relative rounded-xl sm:rounded-[1.8rem] border border-[#7b43b7] bg-[#1b0d30] p-1.5 sm:p-3 overflow-hidden shadow-[0_30px_80px_rgba(10,8,24,0.35)]">
             <DrawingCanvas
               isDrawer={isDrawer}
               strokes={strokes}
@@ -887,7 +889,7 @@ const DrawGame = ({
 
           {/* Mobile: Chat below canvas — compact, ONLY for guesser */}
           {!isDesktop && !isDrawer && (
-            <div className="flex-shrink-0 h-[120px]" data-testid="draw-mobile-chat-panel">
+            <div className="h-[280px] flex-shrink-0" data-testid="draw-mobile-chat-panel">
               <ChatPanel
                 messages={messages}
                 onSendMessage={handleSendMessage}
@@ -909,7 +911,7 @@ const DrawGame = ({
         </div>
         
         {/* Right sidebar: Tools (drawer only) OR Chat (guesser only) */}
-        <div className={`flex min-h-0 flex-col gap-4 w-full ${isDesktop ? 'lg:w-[280px]' : ''}`}>
+        {isDesktop && <div className="flex min-w-0 flex-col gap-4 w-full">
           {/* Tools — ONLY for drawer */}
           {isDrawer && isDesktop && (
             <ToolsPanel
@@ -927,7 +929,7 @@ const DrawGame = ({
           
           {/* Chat — ONLY for guesser */}
           {!isDrawer && (
-          <div className="flex-1 min-h-[220px] lg:min-h-0" data-testid="draw-guesser-chat-panel">
+          <div className="h-[440px]" data-testid="draw-guesser-chat-panel">
               <ChatPanel
                 messages={messages}
                 onSendMessage={handleSendMessage}
@@ -936,7 +938,7 @@ const DrawGame = ({
               />
           </div>
           )}
-        </div>
+        </div>}
         </div>
       </div>
       
@@ -985,8 +987,8 @@ const DrawGame = ({
       
       {/* Game End Modal */}
       {showGameEnd && (
-        <div className="absolute inset-0 z-60 flex items-center justify-center bg-black/80">
-          <div className="bg-[#1a1a2e] rounded-2xl border border-purple-500/30 p-8 max-w-md w-full mx-4 text-center">
+        <div className="draw-game-results fixed inset-0 z-[60] flex overflow-y-auto bg-black/80 p-4">
+          <div className="m-auto bg-[#1a1a2e] rounded-2xl border border-purple-500/30 p-4 sm:p-8 max-w-md w-full text-center break-words">
             <h2 className="text-3xl font-bold text-white mb-4">Game Over!</h2>
             
             {roundEndData?.winner_username && (
@@ -1012,7 +1014,7 @@ const DrawGame = ({
               })}
             </div>
             
-            <div className="flex gap-3">
+            <div className="flex flex-col gap-3 sm:flex-row">
               <button
                 onClick={handleLeaveGame}
                 className="flex-1 px-6 py-3 bg-white/10 hover:bg-white/20 rounded-xl text-white transition-colors"

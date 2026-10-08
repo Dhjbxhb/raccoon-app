@@ -1,0 +1,58 @@
+.draw-game-screen {
+  height: 100vh;
+  height: 100dvh;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right)
+    env(safe-area-inset-bottom) env(safe-area-inset-left);
+  overflow-wrap: anywhere;
+}
+
+.draw-game-screen > * {
+  flex-shrink: 0;
+}
+
+.draw-game-canvas {
+  flex: none;
+  width: 100%;
+}
+
+.draw-game-canvas > div {
+  height: auto;
+  aspect-ratio: 4 / 3;
+}
+
+.draw-game-canvas canvas {
+  display: block;
+}
+
+.draw-game-videos > div {
+  min-width: 0;
+  max-width: calc((100% - 1rem) / 2);
+}
+
+.draw-game-videos > div > div {
+  max-width: 100%;
+}
+
+.draw-game-results {
+  height: 100vh;
+  height: 100dvh;
+}
+
+@media (max-width: 1023px) {
+  .draw-game-board {
+    width: 100%;
+    max-width: 48rem;
+    margin-inline: auto;
+  }
+
+  .draw-game-canvas {
+    order: 1;
+  }
+
+  .draw-game-board > [data-testid='draw-mobile-tools-panel'],
+  .draw-game-board > [data-testid='draw-mobile-chat-panel'] {
+    order: 2;
+  }
+}

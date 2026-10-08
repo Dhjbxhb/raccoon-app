@@ -1,0 +1,67 @@
+RACCOON APP - PHASE 2, PART A - DELIVERY NOTE
+================================================
+
+This note covers everything completed and delivered in Phase 2, Part A.
+Every item below has been tested and is live on the production site.
+
+
+1. GENDER FILTER (Premium Feature)
+-----------------------------------
+- Users can filter matches by: All / Male / Female
+- Male and Female filtering is Premium-only - free users stay on "All"
+- Fixed a backend accuracy bug where the filter could match the wrong
+  gender or silently ignore the filter - now it is always accurate and
+  never causes matching to hang
+
+2. CONTINENT FILTER (Premium Feature)
+---------------------------------------
+- Replaced the old country-by-country filter with a cleaner 7-continent
+  filter: Europe, Asia, Middle East, North America, South America,
+  Africa, Oceania
+- Free users stay on "Worldwide"
+- If no one is available in the selected continent, the app automatically
+  falls back to Worldwide after a short wait, so users are never stuck
+- Fixed a backend accuracy bug affecting how the filter matched users
+
+3. PROFILE PICTURE
+--------------------
+- Users (including Guest accounts) can upload and change their profile
+  picture from the Profile page
+- Fixed a bug where uploading a normal-sized phone photo failed with an
+  error ("Could not upload picture right now") - this affected every
+  account type, not just Guests
+
+4. PHONE NUMBER / OTP LOGIN
+------------------------------
+- Added Phone Number + OTP as a new sign-up and login method, alongside
+  Google, Email/Password, and Guest
+- Includes a country-code and flag picker
+
+5. ACCURATE PARTNER INFO DURING MATCHES
+------------------------------------------
+- Fixed a bug where a matched partner's real profile picture and age were
+  not showing during video calls (a plain letter icon showed instead,
+  even when the other user had a real photo and birth date on file)
+- Partner's picture, name, age, and country now display correctly both
+  while connecting and during the call
+
+6. GOOGLE LOGIN FIX
+----------------------
+- Fixed an issue where some accounts logging in with Google were
+  incorrectly stuck on a "Verify Your Email" screen with no code actually
+  being sent (only worked after manually pressing "Resend")
+- Google-verified accounts are no longer routed through email
+  verification unnecessarily
+
+7. EMAIL TEMPLATE FIX (Password Reset / Email Verification)
+----------------------------------------------------------------
+- Fixed the password-reset and verification emails looking broken on
+  iPhone (Apple Mail's dark mode was washing out the text/colors)
+- Fixed the Raccoon logo image in these emails, which was stretched and
+  oversized
+
+And please check the mail where you gave me access to Firebase. I’ve sent you a message there because I have an issue I need to discuss with you.
+
+
+All items above are live on the production site and have been verified
+through automated tests and manual testing before delivery.

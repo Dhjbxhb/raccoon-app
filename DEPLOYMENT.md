@@ -1,81 +1,79 @@
-# RACCOON APP - Production Deployment Configuration
-# Optimized for Hostinger VPS deployment
+# Raccoon App — Production Deployment (as actually configured)
 
-## Server Requirements
-- Node.js 18+ or 20+
-- Python 3.11+
-- MongoDB 7.0+
-- Nginx (reverse proxy)
-- SSL Certificate (Let's Encrypt)
+This describes the real, live deployment on Hostinger VPS `72.60.68.161`, serving `raccoon.com.co`. For day-to-day operations (backups, restore, troubleshooting), see `OPERATIONS.md`.
+
+## Server
+- Hostinger VPS, Ubuntu 24.04.3 LTS, 2 vCPU, 7.8 GB RAM, 96 GB disk
+- Node.js v20.20.2, Python 3.12, Nginx, PM2, Certbot, Coturn
+
+## Code Location
+- App root: `/root/raccoon` (Git clone of `github.com/Dhjbxhb/raccoon-app`, via a read-only deploy key)
+- Deployed frontend static build: `/var/www/raccoon`
 
 ## Environment Variables
 
-### Backend (.env)
+### Backend (`/root/raccoon/backend/.env`)
 ```
-MONGO_URL=mongodb://localhost:27017/raccoon_app
+JWT_SECRET_KEY=<random secret>
+CORS_ORIGINS=*
+MONGO_URL=<MongoDB Atlas connection string>
 DB_NAME=raccoon_app
-JWT_SECRET_KEY=your-production-secret-key-min-32-chars
-FIREBASE_API_KEY=your-firebase-key
-STRIPE_SECRET_KEY=your-stripe-live-key
-NODE_ENV=production
+STRIPE_SECRET_KEY=<Stripe key — currently test/placeholder>
+STRIPE_WEBHOOK_SECRET=<Stripe webhook secret — not yet set>
+EMERGENT_LLM_KEY=<optional, AI moderation — currently non-functional, see note below>
+TURN_SECRET=<shared secret for Coturn time-limited credentials>
+TURN_SERVER_HOST=72.60.68.161
 ```
 
-### Frontend (.env)
+### Frontend (`/root/raccoon/frontend/.env`)
 ```
-REACT_APP_BACKEND_URL=https://your-domain.com
-REACT_APP_SOCKET_URL=https://your-domain.com
-NODE_ENV=production
+REACT_APP_BACKEND_URL=https://raccoon.com.co
+REACT_APP_FIREBASE_API_KEY=<Firebase config>
+REACT_APP_FIREBASE_AUTH_DOMAIN=raccoon-app-28508.firebaseapp.com
+REACT_APP_FIREBASE_PROJECT_ID=raccoon-app-28508
+REACT_APP_FIREBASE_STORAGE_BUCKET=raccoon-app-28508.firebasestorage.app
+REACT_APP_FIREBASE_MESSAGING_SENDER_ID=468381925496
+REACT_APP_FIREBASE_APP_ID=<Firebase app id>
+REACT_APP_FIREBASE_MEASUREMENT_ID=<Firebase measurement id>
 ```
 
-## Build Commands
+Neither `.env` file is committed to Git — they live only on the server. See `OPERATIONS.md` for what each value means and where it comes from.
 
-### Frontend Production Build
+## Build & Run
+
+### Backend — runs via PM2, not systemd/gunicorn
 ```bash
-cd frontend
+cd /root/raccoon/backend
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+
+pm2 start "venv/bin/python -m uvicorn server:app --host 0.0.0.0 --port 8000" --name raccoon-backend
+pm2 save
+pm2 startup   # enables auto-start on VPS reboot
+```
+PM2 process name: `raccoon-backend`. Restart with `pm2 restart raccoon-backend --update-env` after any `.env` or code change.
+
+### Frontend — static production build, served by Nginx (no dev server, no PM2 process for it)
+```bash
+cd /root/raccoon/frontend
+yarn install
 yarn build
+rsync -a --delete build/ /var/www/raccoon/
+chown -R www-data:www-data /var/www/raccoon
 ```
+The build is deployed to `/var/www/raccoon` rather than under `/root` because Nginx runs as `www-data`, which cannot traverse the `/root` directory (`drwx------` permissions) — this was deliberately chosen instead of loosening `/root`'s permissions.
 
-### Backend Production Run
-```bash
-cd backend
-gunicorn server:app -w 4 -k uvicorn.workers.UvicornWorker --bind 0.0.0.0:8001 --timeout 60 --keep-alive 5
-```
-
-## Nginx Configuration
+## Nginx Configuration (actual, at `/etc/nginx/sites-available/raccoon`)
 ```nginx
 server {
-    listen 80;
-    server_name your-domain.com;
-    return 301 https://$host$request_uri;
-}
+    server_name raccoon.com.co www.raccoon.com.co;
 
-server {
-    listen 443 ssl http2;
-    server_name your-domain.com;
+    root /var/www/raccoon;
+    index index.html;
 
-    ssl_certificate /etc/letsencrypt/live/your-domain.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/your-domain.com/privkey.pem;
-
-    # Gzip compression
-    gzip on;
-    gzip_types text/plain text/css application/json application/javascript text/xml application/xml;
-    gzip_min_length 256;
-
-    # Static files (React build)
-    location / {
-        root /var/www/raccoon/frontend/build;
-        try_files $uri $uri/ /index.html;
-        
-        # Cache static assets
-        location ~* \.(js|css|png|jpg|jpeg|gif|ico|svg|woff|woff2)$ {
-            expires 1y;
-            add_header Cache-Control "public, immutable";
-        }
-    }
-
-    # API proxy
     location /api/ {
-        proxy_pass http://127.0.0.1:8001/api/;
+        proxy_pass http://127.0.0.1:8000;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
@@ -83,84 +81,49 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-        
-        # WebSocket settings
+        proxy_cache_bypass $http_upgrade;
         proxy_read_timeout 86400;
-        proxy_send_timeout 86400;
     }
 
-    # Socket.IO specific path
-    location /api/socket.io/ {
-        proxy_pass http://127.0.0.1:8001/api/socket.io/;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        
-        # Low latency settings
-        proxy_buffering off;
-        proxy_read_timeout 86400;
-        proxy_send_timeout 86400;
+    location / {
+        try_files $uri /index.html;
     }
+
+    listen 443 ssl; # managed by Certbot
+    ssl_certificate /etc/letsencrypt/live/raccoon.com.co/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/raccoon.com.co/privkey.pem;
+    include /etc/letsencrypt/options-ssl-nginx.conf;
+    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
+}
+server {
+    if ($host = www.raccoon.com.co) { return 301 https://$host$request_uri; }
+    if ($host = raccoon.com.co) { return 301 https://$host$request_uri; }
+    listen 80;
+    server_name raccoon.com.co www.raccoon.com.co;
+    return 404;
 }
 ```
+Note: `/api/` proxies to the backend directly, with one shared `location /` doing SPA fallback (`try_files ... /index.html`) — Socket.IO traffic goes through `/api/socket.io/`, already covered by the `/api/` block.
 
-## Systemd Service (backend)
-```ini
-[Unit]
-Description=Raccoon App Backend
-After=network.target mongodb.service
+## TURN Server (Coturn) — implemented, not just recommended
+Self-hosted on the same VPS. Config at `/etc/turnserver.conf`, running on port 3478 (UDP + TCP).
 
-[Service]
-User=www-data
-WorkingDirectory=/var/www/raccoon/backend
-Environment="PATH=/var/www/raccoon/venv/bin"
-ExecStart=/var/www/raccoon/venv/bin/gunicorn server:app -w 4 -k uvicorn.workers.UvicornWorker --bind 127.0.0.1:8001 --timeout 60
-Restart=always
-RestartSec=5
+Uses **time-limited credentials** (not a static password): the backend exposes `GET /api/turn-credentials`, which generates a fresh HMAC-signed username/password pair valid for 1 hour, using `TURN_SECRET`. The frontend (`webrtcConfig.js` / `useWebRTC.js`) fetches these automatically before starting a call — nothing permanent is exposed in the browser.
 
-[Install]
-WantedBy=multi-user.target
+```bash
+systemctl status coturn
+systemctl enable coturn   # already enabled, starts on VPS reboot
 ```
 
-## Performance Optimizations Applied
+## SSL
+Managed by Certbot / Let's Encrypt, auto-renewal via systemd timer. Check status:
+```bash
+certbot certificates
+```
+**Known failure mode:** if the domain's DNS ever stops pointing to this VPS (e.g., nameservers changed, as happened once already), Certbot's renewal will silently fail on each attempt since it can't verify domain ownership — and the cert will eventually expire without obvious warning. Worth checking `certbot certificates` periodically (see `OPERATIONS.md`).
 
-### Frontend
-- Lazy loading for all page components
-- Image compression (5MB -> 0.33MB)
-- Font display swap for faster rendering
-- Reduced star animations for smoother UX
-- WebSocket prefer websocket transport
-
-### Backend
-- GZip compression for all responses
-- Connection pooling (50 max)
-- Non-blocking database initialization
-- Local MongoDB fallback
-- Optimized Socket.IO settings (ping_interval=10s)
-
-### WebRTC
-- Lower video resolution for speed (640x480)
-- Reduced ICE candidate pool (5)
-- Faster connection timeout (15s)
-- Optimized frame rate (24fps)
-
-## TURN Server Recommendation
-For production, use a dedicated TURN server:
-- Coturn (self-hosted)
-- Twilio Network Traversal Service
-- Xirsys
-
-## Monitoring
-- Add PM2 or similar process manager
-- Set up health check endpoint monitoring
-- Configure error logging to external service
-
-## Estimated Performance
-- Page load: < 2 seconds
-- API response: < 100ms
-- WebSocket latency: < 50ms
-- WebRTC connection: < 5 seconds
+## Known Limitations / Not Yet Production-Hardened
+- `CORS_ORIGINS` is currently set to `*` (allow all) — should be narrowed to `https://raccoon.com.co` before wider public launch.
+- `STRIPE_SECRET_KEY` is a test/placeholder key — real payments are not yet live (intentionally postponed).
+- AI-based chat moderation (`EMERGENT_LLM_KEY` / `emergentintegrations` package) is present in the code but non-functional — the package isn't available outside the original Emergent platform. It fails safely (rule-based moderation still works), but AI moderation itself does nothing right now.
+- No automated database backups are configured yet (MongoDB Atlas free tier doesn't include them by default) — see `OPERATIONS.md` for manual backup steps.
