@@ -11,6 +11,7 @@ import uuid
 import random
 import math
 from rapidfuzz import fuzz
+from services.db_service import get_database
 
 # PERFORMANCE: Only log errors, not info
 logger = logging.getLogger(__name__)
@@ -19,16 +20,6 @@ logger.setLevel(logging.WARNING)
 # ============================================================
 # DATABASE HELPERS
 # ============================================================
-
-_db = None
-
-def get_database():
-    """Get database instance"""
-    global _db
-    if _db is None:
-        from services.db_service import get_database as get_db
-        _db = get_db()
-    return _db
 
 def get_feud_sessions_collection():
     return get_database()['feud_sessions']

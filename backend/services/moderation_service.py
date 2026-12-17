@@ -1,8 +1,11 @@
 import os
 import re
 import logging
-from typing import Optional, Dict, List
-from datetime import datetime, timezone
+from bisect import bisect_right
+from collections import OrderedDict
+from threading import Lock
+from time import monotonic
+from typing import Optional, Dict
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -196,38 +199,55 @@ Be lenient with casual conversation but strict with clear violations."""
 
 class ContentModerator:
     """Combined moderation service"""
-    
-    def __init__(self):
+
+    # A process has no shared rate state. Refuse new entries at capacity
+    # instead of evicting an actor whose window still applies.
+    def __init__(self, *, max_messages: int = 10, window_seconds: int = 60, max_actors: int = 8192):
+        if min(max_messages, window_seconds, max_actors) <= 0:
+            raise ValueError("Moderation rate limits must be positive")
         self.rule_based = RuleBasedModeration()
         self.ai_moderation = AIModeration()
-        self.user_message_counts: Dict[str, List[datetime]] = {}
-    
-    def check_rate_limit(self, user_id: str, max_messages: int = 10, window_seconds: int = 60) -> ModerationResult:
-        """Check if user is sending messages too fast"""
-        now = datetime.now(timezone.utc)
-        
-        if user_id not in self.user_message_counts:
-            self.user_message_counts[user_id] = []
-        
-        # Clean old messages
-        cutoff = now.timestamp() - window_seconds
-        self.user_message_counts[user_id] = [
-            t for t in self.user_message_counts[user_id] 
-            if t.timestamp() > cutoff
-        ]
-        
-        # Add current message
-        self.user_message_counts[user_id].append(now)
-        
-        if len(self.user_message_counts[user_id]) > max_messages:
+        self._max_messages = max_messages
+        self._window_seconds = window_seconds
+        self._max_actors = max_actors
+        self._recent_attempts: OrderedDict[str, list[float]] = OrderedDict()
+        self._rate_lock = Lock()
+
+    def check_rate_limit(self, user_id: str) -> ModerationResult:
+        """Apply the rolling limit, including attempts that were denied."""
+        with self._rate_lock:
+            now = monotonic()
+            cutoff = now - self._window_seconds
+            # Reclaim oldest idle actors in bounded batches after an idle period.
+            for _ in range(64):
+                oldest = next(iter(self._recent_attempts.values()), None)
+                if oldest is None or oldest[-1] > cutoff:
+                    break
+                self._recent_attempts.popitem(last=False)
+
+            attempts = self._recent_attempts.get(user_id)
+            if attempts is None and len(self._recent_attempts) < self._max_actors:
+                attempts = self._recent_attempts[user_id] = []
+            limited = True
+            if attempts is not None:
+                del attempts[:bisect_right(attempts, cutoff)]
+                limited = len(attempts) == self._max_messages
+                # Older attempts expire before the latest N. Keeping those N
+                # preserves every future admission decision for this actor.
+                if limited:
+                    del attempts[0]
+                attempts.append(now)
+                self._recent_attempts.move_to_end(user_id)
+
+        if limited:
             return ModerationResult(
                 is_flagged=True,
                 reason="rate_limit",
                 confidence=1.0,
-                flagged_content=f"Too many messages ({len(self.user_message_counts[user_id])} in {window_seconds}s)",
+                flagged_content=f"Too many messages ({self._max_messages} per {self._window_seconds}s)",
                 action="block"
             )
-        
+
         return ModerationResult(is_flagged=False)
     
     async def moderate(self, text: str, user_id: str, use_ai: bool = False) -> ModerationResult:

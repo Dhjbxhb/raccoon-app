@@ -9,7 +9,7 @@ import { useWebRTC } from '@/hooks/useWebRTC';
 import { toast } from 'sonner';
 import { 
   ArrowLeft, Loader2, Trophy, 
-  Sparkles, Filter, X, MessageCircle, Crown, Pencil
+  Sparkles, Filter, PhoneOff, X, MessageCircle, Crown, Pencil
 } from 'lucide-react';
 import MatchTopBar from '@/components/match/MatchTopBar';
 import ReportModal from '@/components/match/ReportModal';
@@ -67,11 +67,9 @@ const Match = () => {
     setAutoRejoin,
     rejoinSession
   } = useMatching(socket, seededRoomMatch);
-  const { messages, partnerTyping, sendMessage, retryMessage, startTyping, stopTyping, clearMessages, MessageStatus } = useChat(socket, sessionId, user?.user_id || user?.guest_id);
+  const { messages, partnerTyping, sendMessage, retryMessage, startTyping, stopTyping, clearMessages } = useChat(socket, sessionId, user?.user_id || user?.guest_id);
   
   // Form states
-  const [messageInput, setMessageInput] = useState('');
-  const [typingTimeout, setTypingTimeout] = useState(null);
   const [currentFact, setCurrentFact] = useState(0);
   
   // UI states
@@ -85,6 +83,7 @@ const Match = () => {
   const [isEndingGame, setIsEndingGame] = useState(false);
   
   // Responsive state
+  const [callHeight, setCallHeight] = useState(window.visualViewport?.height);
   const [isMobile, setIsMobile] = useState(window.innerWidth < 1024);
   
   // Refs
@@ -93,6 +92,7 @@ const Match = () => {
   const previousSessionRef = useRef(null);
   const privateRoomRestoreAttemptedRef = useRef(false);
   const privateRoomAutoGameStartedRef = useRef(false);
+  const leavingRef = useRef(false);
   const privateRoomSessionActiveRef = useRef(false);
   
   // ========== GAME STATE MANAGEMENT ==========
@@ -163,7 +163,16 @@ const Match = () => {
   useEffect(() => {
     const handleResize = () => setIsMobile(window.innerWidth < 1024);
     window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
+    // Mobile keyboards can shrink only the visual viewport.
+    const viewport = window.visualViewport;
+    const updateHeight = () => {
+      if (viewport.scale === 1) setCallHeight(viewport.height);
+    };
+    viewport?.addEventListener('resize', updateHeight);
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      viewport?.removeEventListener('resize', updateHeight);
+    };
   }, []);
   
   // ========== COMPLETE STATE RESET FUNCTION ==========
@@ -174,7 +183,6 @@ const Match = () => {
     setUnoGameState(null);
     setDrawGameState(null);
     setGameLoading(null);
-    setMessageInput('');
     setSessionDuration(0);
     if (clearMessages) clearMessages();
   }, [clearMessages]);
@@ -449,7 +457,7 @@ const Match = () => {
       return;
     }
 
-    if (state === 'idle' && user) {
+    if (!leavingRef.current && state === 'idle' && user) {
       startMatching(matchingFilters.gender, matchingFilters.country);
     }
   }, [state, user, matchingFilters, startMatching, privateRoomLaunch]);
@@ -480,7 +488,7 @@ const Match = () => {
       return;
     }
 
-    if (state === 'idle' && privateRoomSessionActiveRef.current) {
+    if (!leavingRef.current && state === 'idle' && privateRoomSessionActiveRef.current) {
       navigate('/private-room');
     }
   }, [privateRoomLaunch, state, navigate]);
@@ -499,27 +507,6 @@ const Match = () => {
     setMatchingFilters(filters);
     if (state === 'searching') startMatching(filters.gender, filters.country);
     toast.success('Filters applied!');
-  };
-
-  // Message handlers
-  const handleSendMessage = (e) => {
-    e.preventDefault();
-    if (messageInput.trim()) {
-      sendMessage(messageInput);
-      setMessageInput('');
-      stopTyping();
-    }
-  };
-
-  const handleInputChange = (e) => {
-    setMessageInput(e.target.value);
-    if (!typingTimeout) startTyping();
-    clearTimeout(typingTimeout);
-    const timeout = setTimeout(() => {
-      stopTyping();
-      setTypingTimeout(null);
-    }, 1000);
-    setTypingTimeout(timeout);
   };
 
   // ========== GAME CONTROL FUNCTIONS ==========
@@ -706,13 +693,17 @@ const Match = () => {
     socket.emit('end_current_game');
   }, [socket, sessionId, isEndingGame]);
 
-  const handleBackToDashboard = useCallback(() => {
+  const exitMatch = (destination) => {
+    if (leavingRef.current) return;
+    leavingRef.current = true;
     setAutoRejoin(false);
     resetAllGameState();
     endCall();
     endSession();
-    navigate(privateRoomLaunch ? '/private-room' : '/dashboard');
-  }, [setAutoRejoin, endCall, endSession, navigate, resetAllGameState, privateRoomLaunch]);
+    navigate(destination, { replace: true });
+  };
+
+  const handleLeave = () => exitMatch('/dashboard');
 
   // ========== CONNECTING STATE ==========
   if (!connected) {
@@ -789,7 +780,11 @@ const Match = () => {
 
   // ========== MATCHED STATE ==========
   return (
-    <div className={`match-container ${isGameActive ? 'match-container--game-mode' : ''}`} data-testid="match-page">
+    <div
+      className={`match-container ${isGameActive ? 'match-container--game-mode' : 'match-call'}`}
+      style={!isGameActive && callHeight ? { height: callHeight } : undefined}
+      data-testid="match-page"
+    >
       
       {/* ===== TOP BAR (hidden during games on mobile) ===== */}
       {(!isGameActive || !isMobile) && (
@@ -798,7 +793,8 @@ const Match = () => {
           sessionDuration={sessionDuration}
           onReport={() => setShowReportModal(true)}
           onSkip={handleSkip}
-          onBack={handleBackToDashboard}
+          onLeave={handleLeave}
+          onBack={() => exitMatch(privateRoomLaunch ? '/private-room' : '/dashboard')}
           isSearching={state === 'searching'}
           isSkipping={isSkipping}
         />
@@ -903,6 +899,17 @@ const Match = () => {
               </>
             )}
           </button>
+          {isMobile && (
+            <button
+              type="button"
+              onClick={handleLeave}
+              className="game-mode-controls__btn game-mode-controls__btn--leave"
+              aria-label="Leave match and return to dashboard"
+            >
+              <PhoneOff size={14} />
+              <span>Leave</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -972,7 +979,8 @@ const Match = () => {
                   className="match-bottombar__game-btn match-bottombar__game-btn--filter"
                   data-testid="filters-btn"
                 >
-                  <Filter size={14} />
+                  <Filter size={16} />
+                  <span>Filters</span>
                 </button>
                 
                 {/* UNO - PROMINENT BUTTON */}
@@ -1034,33 +1042,13 @@ const Match = () => {
               <button
                 onClick={() => setShowChat(!showChat)}
                 className={`match-bottombar__chat-toggle ${showChat ? 'match-bottombar__chat-toggle--active' : ''}`}
+                aria-expanded={showChat}
                 data-testid="chat-toggle"
               >
-                <MessageCircle size={16} />
+                <MessageCircle size={18} />
+                <span>Chat</span>
               </button>
             </div>
-
-            {/* Chat Input */}
-            {showChat && (
-              <form onSubmit={handleSendMessage} className="match-bottombar__chat">
-                <input
-                  type="text"
-                  value={messageInput}
-                  onChange={handleInputChange}
-                  placeholder="Type a message..."
-                  className="match-bottombar__input"
-                  data-testid="message-input"
-                />
-                <button
-                  type="submit"
-                  disabled={!messageInput.trim()}
-                  className="match-bottombar__send"
-                  data-testid="send-button"
-                >
-                  <MessageCircle size={16} />
-                </button>
-              </form>
-            )}
           </div>
         </div>
       )}
@@ -1076,10 +1064,9 @@ const Match = () => {
           onTypingStart={startTyping}
           onTypingStop={stopTyping}
           currentUserId={user?.user_id || user?.guest_id}
-          isExpanded={showChat}
+          key={sessionId}
+          disabled={!sessionId || !socket || isSkipping}
           onToggle={() => setShowChat(!showChat)}
-          isMobile={isMobile}
-          MessageStatus={MessageStatus}
         />
       )}
 

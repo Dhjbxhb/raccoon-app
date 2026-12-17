@@ -204,8 +204,10 @@ class StatsService:
         seconds_to_add = min(int(delta), 60)  # Cap at 60 seconds per heartbeat
         
         if seconds_to_add > 0:
-            await self.add_time_spent(user_id, seconds_to_add, is_guest)
+            # Claim this interval before I/O so a simultaneous disconnect
+            # cannot also count it or overwrite a replacement heartbeat.
             self._platform_heartbeats[user_id] = now
+            await self.add_time_spent(user_id, seconds_to_add, is_guest)
         
         return seconds_to_add
     
@@ -216,22 +218,14 @@ class StatsService:
         
         Returns the total seconds added in this final update.
         """
-        now = datetime.now(timezone.utc)
-        last_heartbeat = self._platform_heartbeats.get(user_id)
-        
-        if last_heartbeat:
-            delta = (now - last_heartbeat).total_seconds()
-            seconds_to_add = min(int(delta), 120)  # Cap at 2 minutes for final update
-            
-            if seconds_to_add > 0:
-                await self.add_time_spent(user_id, seconds_to_add, is_guest)
-            
-            # Clean up
-            del self._platform_heartbeats[user_id]
-            logger.debug(f"Platform session ended for user {user_id}, added {seconds_to_add}s")
-            return seconds_to_add
-        
-        return 0
+        seconds = self.detach_platform_session(user_id, datetime.now(timezone.utc))
+        if seconds:
+            await self.add_time_spent(user_id, seconds, is_guest)
+        return seconds
+
+    def detach_platform_session(self, user_id: str, ended_at: datetime) -> int:
+        heartbeat = self._platform_heartbeats.pop(user_id, None)
+        return max(0, min(int((ended_at - heartbeat).total_seconds()), 120)) if heartbeat else 0
     
     # ==========================================
     # Match Session Tracking
@@ -247,16 +241,9 @@ class StatsService:
         
         Returns session duration in seconds.
         """
-        start_time = self._active_sessions.get(user_id)
-        if not start_time:
+        duration_seconds = self.detach_match_session(user_id, datetime.now(timezone.utc))
+        if duration_seconds is None:
             return 0
-        
-        now = datetime.now(timezone.utc)
-        duration_seconds = int((now - start_time).total_seconds())
-        
-        # Clean up
-        if user_id in self._active_sessions:
-            del self._active_sessions[user_id]
         
         # Increment session count
         await self.increment_session_count(user_id, is_guest)
@@ -267,6 +254,28 @@ class StatsService:
         
         logger.info(f"Match session ended for {user_id}: {duration_seconds}s")
         return duration_seconds
+
+    def detach_match_session(self, user_id: str, ended_at: datetime) -> Optional[int]:
+        started_at = self._active_sessions.pop(user_id, None)
+        return max(0, int((ended_at - started_at).total_seconds())) if started_at else None
+
+    async def persist_disconnect_stats(
+        self, user_id: str, is_guest: bool, platform_seconds: int, match_seconds: Optional[int],
+    ) -> None:
+        increments = {}
+        total_seconds = platform_seconds + (match_seconds or 0)
+        if total_seconds:
+            increments['total_time_spent'] = total_seconds
+        if match_seconds is not None:
+            increments['total_sessions'] = 1
+        if not increments:
+            return
+
+        collection = get_guests_collection() if is_guest else get_users_collection()
+        key = 'guest_id' if is_guest else 'user_id'
+        result = await collection.update_one({key: user_id}, {'$inc': increments})
+        if result.matched_count != 1:
+            raise RuntimeError('Disconnect statistics account unavailable')
     
     # ==========================================
     # Computed Stats from Sessions Collection

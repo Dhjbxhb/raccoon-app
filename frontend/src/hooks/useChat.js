@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 
 // Simple UUID v4 generator (no external dependency)
 const generateUUID = () => {
@@ -46,8 +46,8 @@ export const useChat = (socket, sessionId, currentUserId, contextType = 'match')
   const typingDebounceRef = useRef(null);
   
   // Convert map to sorted array for rendering
-  const messages = Array.from(messagesMap.values())
-    .sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+  const messages = useMemo(() => Array.from(messagesMap.values())
+    .sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp)), [messagesMap]);
   
   const MAX_MESSAGES = 500;
   
@@ -311,6 +311,18 @@ export const useChat = (socket, sessionId, currentUserId, contextType = 'match')
     handlePartnerStoppedTyping
   ]);
 
+  const emitPending = useCallback((message) => {
+    const { temp_id, content, session_id } = message;
+    const attempt = { ...message, sentAt: Date.now() };
+    pendingMessagesRef.current.set(temp_id, attempt);
+    socket.emit('send_message', { content, temp_id, session_id, context_type: contextType });
+    setTimeout(() => {
+      if (pendingMessagesRef.current.get(temp_id) === attempt) {
+        updatePendingMessage(temp_id, { status: MessageStatus.FAILED, error: 'Message timeout' });
+      }
+    }, 10000);
+  }, [socket, contextType, updatePendingMessage]);
+
   // ========== SEND MESSAGE ==========
   const sendMessage = useCallback((content) => {
     console.log('=== SEND MESSAGE ===');
@@ -343,50 +355,16 @@ export const useChat = (socket, sessionId, currentUserId, contextType = 'match')
     // Add to state immediately (optimistic)
     addMessage(optimisticMessage);
     
-    // Track as pending
-    pendingMessagesRef.current.set(tempId, {
-      ...optimisticMessage,
-      sentAt: Date.now()
-    });
-    
-    // Emit to server
-    console.log('Emitting send_message to server');
-    socket.emit('send_message', {
-      content: trimmedContent,
-      temp_id: tempId,
-      session_id: sessionId,
-      context_type: contextType
-    });
-    
-    // Set timeout for failure detection (10 seconds)
-    setTimeout(() => {
-      if (pendingMessagesRef.current.has(tempId)) {
-        console.log('Message timeout:', tempId);
-        updatePendingMessage(tempId, {
-          status: MessageStatus.FAILED,
-          error: 'Message timeout'
-        });
-      }
-    }, 10000);
-    
-  }, [socket, sessionId, currentUserId, contextType, addMessage, updatePendingMessage]);
+    emitPending(optimisticMessage);
+  }, [socket, sessionId, currentUserId, addMessage, emitPending]);
 
   // ========== RETRY FAILED MESSAGE ==========
   const retryMessage = useCallback((tempId) => {
-    const pending = pendingMessagesRef.current.get(tempId);
-    if (!pending) return;
-    
-    // Update status to sending
+    const failed = messages.find(msg => msg.temp_id === tempId && msg.status === MessageStatus.FAILED);
+    if (!socket || !failed || failed.session_id !== sessionId || pendingMessagesRef.current.has(tempId)) return;
     updatePendingMessage(tempId, { status: MessageStatus.SENDING, error: null });
-    
-    // Re-emit
-    socket.emit('send_message', {
-      content: pending.content,
-      temp_id: tempId,
-      session_id: sessionId,
-      context_type: contextType
-    });
-  }, [socket, sessionId, contextType, updatePendingMessage]);
+    emitPending(failed);
+  }, [messages, socket, sessionId, updatePendingMessage, emitPending]);
 
   // ========== TYPING INDICATORS ==========
   const startTyping = useCallback(() => {

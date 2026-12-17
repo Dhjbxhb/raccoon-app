@@ -1,5 +1,5 @@
 from fastapi import Request, HTTPException, status
-from services.auth_service import AuthService
+from services.auth_service import AuthService, token_is_current, token_issued_at
 from services.db_service import get_users_collection, get_guests_collection
 
 
@@ -41,8 +41,7 @@ async def verify_token(request: Request) -> dict:
             detail="Account no longer exists"
         )
 
-    token_valid_after = account.get('token_valid_after')
-    if token_valid_after and payload.get('iat', 0) < token_valid_after:
+    if not token_is_current(token_issued_at(payload), account.get('token_valid_after')):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Session has been logged out, please sign in again"

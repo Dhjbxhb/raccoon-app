@@ -28,6 +28,28 @@ const COLORS = [
 
 // Brush sizes
 const BRUSH_SIZES = [4, 8, 12, 16, 20];
+// One extra point lets the server reject an oversized gesture as a whole.
+const MAX_STROKE_PREVIEW_POINTS = 4097;
+
+function fillCanvas(ctx, canvas) {
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+}
+
+function drawStroke(ctx, stroke) {
+  if (!stroke.points || stroke.points.length < 2) return;
+
+  ctx.beginPath();
+  ctx.strokeStyle = stroke.tool === 'eraser' ? '#ffffff' : stroke.color;
+  ctx.lineWidth = stroke.width;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.moveTo(stroke.points[0][0], stroke.points[0][1]);
+  for (let i = 1; i < stroke.points.length; i++) {
+    ctx.lineTo(stroke.points[i][0], stroke.points[i][1]);
+  }
+  ctx.stroke();
+}
 
 // === DRAWING CANVAS COMPONENT ===
 const DrawingCanvas = memo(({ 
@@ -41,130 +63,118 @@ const DrawingCanvas = memo(({
   tool
 }) => {
   const canvasRef = useRef(null);
-  const [isDrawing, setIsDrawing] = useState(false);
-  const [currentStroke, setCurrentStroke] = useState(null);
-  const lastPointRef = useRef(null);
-  const rafRef = useRef(null);
-  
-  // PERFORMANCE: Use requestAnimationFrame for smooth redraw
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    
-    // Cancel any pending animation frame
-    if (rafRef.current) {
-      cancelAnimationFrame(rafRef.current);
+  const committedStrokes = useRef(strokes);
+  const draft = useRef(null);
+  const raster = useRef(null);
+  const pendingFrame = useRef(null);
+
+  const releaseRaster = useCallback(() => {
+    if (raster.current) {
+      raster.current.canvas.width = 0;
+      raster.current.canvas.height = 0;
+      raster.current = null;
     }
-    
-    rafRef.current = requestAnimationFrame(() => {
-      const ctx = canvas.getContext('2d', { alpha: false });  // Disable alpha for speed
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      
-      // Draw all strokes
-      strokes.forEach(stroke => {
-        drawStroke(ctx, stroke);
-      });
-      
-      // Draw current stroke if any
-      if (currentStroke) {
-        drawStroke(ctx, currentStroke);
+  }, []);
+
+  const schedulePaint = useCallback(() => {
+    if (pendingFrame.current !== null) return;
+    pendingFrame.current = requestAnimationFrame(() => {
+      pendingFrame.current = null;
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d', { alpha: false });
+      const history = committedStrokes.current;
+
+      if (!history.length) {
+        releaseRaster();
+        fillCanvas(ctx, canvas);
+      } else {
+        if (!raster.current) {
+          const backing = document.createElement('canvas');
+          backing.width = canvas.width;
+          backing.height = canvas.height;
+          raster.current = { canvas: backing, strokes: null };
+        }
+        const backing = raster.current;
+        if (backing.strokes !== history) {
+          const backingContext = backing.canvas.getContext('2d', { alpha: false });
+          fillCanvas(backingContext, backing.canvas);
+          history.forEach(stroke => drawStroke(backingContext, stroke));
+          backing.strokes = history;
+        }
+        ctx.drawImage(backing.canvas, 0, 0);
       }
+      if (draft.current) drawStroke(ctx, draft.current);
     });
-    
-    return () => {
-      if (rafRef.current) {
-        cancelAnimationFrame(rafRef.current);
-      }
-    };
-  }, [strokes, currentStroke]);
-  
-  const drawStroke = (ctx, stroke) => {
-    if (!stroke.points || stroke.points.length < 2) return;
-    
-    ctx.beginPath();
-    ctx.strokeStyle = stroke.tool === 'eraser' ? '#ffffff' : stroke.color;
-    ctx.lineWidth = stroke.width;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    
-    ctx.moveTo(stroke.points[0][0], stroke.points[0][1]);
-    for (let i = 1; i < stroke.points.length; i++) {
-      ctx.lineTo(stroke.points[i][0], stroke.points[i][1]);
+  }, [releaseRaster]);
+
+  useEffect(() => {
+    committedStrokes.current = strokes;
+    schedulePaint();
+  }, [strokes, schedulePaint]);
+
+  useEffect(() => {
+    if (!isDrawer && draft.current) {
+      draft.current = null;
+      schedulePaint();
     }
-    ctx.stroke();
-  };
-  
-  const getCanvasPoint = (e) => {
+  }, [isDrawer, schedulePaint]);
+
+  useEffect(() => () => {
+    if (pendingFrame.current !== null) {
+      cancelAnimationFrame(pendingFrame.current);
+      pendingFrame.current = null;
+    }
+    draft.current = null;
+    releaseRaster();
+  }, [releaseRaster]);
+
+  const getCanvasPoint = (event) => {
     const canvas = canvasRef.current;
     const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    
-    let clientX, clientY;
-    if (e.touches) {
-      clientX = e.touches[0].clientX;
-      clientY = e.touches[0].clientY;
-    } else {
-      clientX = e.clientX;
-      clientY = e.clientY;
-    }
-    
+    const point = event.touches ? event.touches[0] : event;
     return [
-      (clientX - rect.left) * scaleX,
-      (clientY - rect.top) * scaleY
+      (point.clientX - rect.left) * (canvas.width / rect.width),
+      (point.clientY - rect.top) * (canvas.height / rect.height)
     ];
   };
-  
-  const startDrawing = (e) => {
+
+  const startDrawing = (event) => {
     if (!isDrawer) return;
-    e.preventDefault();
-    
-    const point = getCanvasPoint(e);
-    const newStroke = {
-      points: [point],
+    event.preventDefault();
+    draft.current = {
+      points: [getCanvasPoint(event)],
       color: currentColor,
       width: brushSize,
-      tool: tool
+      tool,
     };
-    setCurrentStroke(newStroke);
-    setIsDrawing(true);
-    lastPointRef.current = point;
+    schedulePaint();
   };
-  
-  const draw = (e) => {
-    if (!isDrawing || !isDrawer || !currentStroke) return;
-    e.preventDefault();
-    
-    const point = getCanvasPoint(e);
-    
-    // Smooth drawing - only add point if moved enough
-    const lastPoint = lastPointRef.current;
-    const distance = Math.sqrt(
-      Math.pow(point[0] - lastPoint[0], 2) + 
-      Math.pow(point[1] - lastPoint[1], 2)
-    );
-    
-    if (distance > 2) {
-      setCurrentStroke(prev => ({
-        ...prev,
-        points: [...prev.points, point]
-      }));
-      lastPointRef.current = point;
+
+  const draw = (event) => {
+    const stroke = draft.current;
+    if (!isDrawer || !stroke) return;
+    event.preventDefault();
+    if (stroke.points.length >= MAX_STROKE_PREVIEW_POINTS) return;
+
+    const point = getCanvasPoint(event);
+    const last = stroke.points[stroke.points.length - 1];
+    const dx = point[0] - last[0];
+    const dy = point[1] - last[1];
+    if (dx * dx + dy * dy > 4) {
+      stroke.points.push(point);
+      schedulePaint();
     }
   };
-  
+
   const endDrawing = () => {
-    if (!isDrawing || !currentStroke) return;
-    
-    if (currentStroke.points.length >= 2) {
-      onStroke(currentStroke);
-    }
-    setCurrentStroke(null);
-    setIsDrawing(false);
-    lastPointRef.current = null;
+    const stroke = draft.current;
+    if (!stroke) return;
+    draft.current = null;
+    if (isDrawer && stroke.points.length >= 2) onStroke(stroke);
+    schedulePaint();
   };
-  
+
   return (
     <div className="relative w-full h-full">
       <canvas
@@ -532,12 +542,13 @@ const DrawGame = ({
 }) => {
   // Game state
   const [gameState, setGameState] = useState(initialGameState || null);
-  const [strokes, setStrokes] = useState([]);
+  const [strokes, setStrokes] = useState(() => initialGameState?.canvas_data || []);
   const [messages, setMessages] = useState([]);
   const [timeLeft, setTimeLeft] = useState(30);
   const [showRoundEnd, setShowRoundEnd] = useState(false);
   const [roundEndData, setRoundEndData] = useState(null);
   const [showGameEnd, setShowGameEnd] = useState(false);
+  const [drawError, setDrawError] = useState(null);
   
   // Drawing state
   const [currentColor, setCurrentColor] = useState('#000000');
@@ -566,28 +577,32 @@ const DrawGame = ({
     if (!socket) return;
     
     const handleGameStarted = (data) => {
-      console.log('Draw game started:', data);
       setGameState(data.game_state);
       setStrokes(data.game_state?.canvas_data || []);
       setTimeLeft(data.game_state?.round_time_limit || 30);
+      setDrawError(null);
     };
     
     const handleStrokeReceived = (data) => {
-      console.log('Stroke received:', data);
       setStrokes(prev => [...prev, data.stroke]);
+      setDrawError(null);
     };
     
     const handleUndo = (data) => {
       console.log('Undo received:', data);
       if (data.removed_stroke_id) {
         setStrokes(prev => prev.filter(s => s.id !== data.removed_stroke_id));
+        setDrawError(null);
       }
     };
     
     const handleCanvasCleared = () => {
       console.log('Canvas cleared');
       setStrokes([]);
+      setDrawError(null);
     };
+
+    const handleDrawError = (data) => setDrawError(data.message || 'Drawing could not be saved.');
     
     const handleGuessResult = (data) => {
       console.log('Guess result:', data);
@@ -604,7 +619,6 @@ const DrawGame = ({
     };
     
     const handleRoundEnded = (data) => {
-      console.log('Round ended:', data);
       setShowRoundEnd(true);
       setRoundEndData(data);
       
@@ -615,13 +629,13 @@ const DrawGame = ({
     };
     
     const handleRoundStarted = (data) => {
-      console.log('Round started:', data);
       setGameState(data.game_state);
       setStrokes([]);
       setMessages([]);
       setTimeLeft(data.game_state?.round_time_limit || 30);
       setShowRoundEnd(false);
       setRoundEndData(null);
+      setDrawError(null);
     };
     
     const handleGameEnded = (data) => {
@@ -638,6 +652,7 @@ const DrawGame = ({
     socket.on('draw_stroke_received', handleStrokeReceived);
     socket.on('draw_undo', handleUndo);
     socket.on('draw_canvas_cleared', handleCanvasCleared);
+    socket.on('draw_error', handleDrawError);
     socket.on('draw_guess_result', handleGuessResult);
     socket.on('draw_round_ended', handleRoundEnded);
     socket.on('draw_round_started', handleRoundStarted);
@@ -648,6 +663,7 @@ const DrawGame = ({
       socket.off('draw_stroke_received', handleStrokeReceived);
       socket.off('draw_undo', handleUndo);
       socket.off('draw_canvas_cleared', handleCanvasCleared);
+      socket.off('draw_error', handleDrawError);
       socket.off('draw_guess_result', handleGuessResult);
       socket.off('draw_round_ended', handleRoundEnded);
       socket.off('draw_round_started', handleRoundStarted);
@@ -678,21 +694,29 @@ const DrawGame = ({
     };
   }, [showRoundEnd, showGameEnd, socket]);
   
-  // Handle stroke from local drawer
-  const handleStroke = useCallback((stroke) => {
-    setStrokes(prev => [...prev, stroke]);
-    socket?.emit('draw_stroke', { stroke });
+  const sendCanvasAction = useCallback((event, payload) => {
+    if (!socket?.connected) {
+      setDrawError('Reconnect to continue drawing.');
+      return;
+    }
+    if (payload) socket.emit(event, payload);
+    else socket.emit(event);
   }, [socket]);
+
+  // Keep completed strokes only after the server broadcasts acceptance.
+  const handleStroke = useCallback((stroke) => {
+    sendCanvasAction('draw_stroke', { stroke });
+  }, [sendCanvasAction]);
   
   // Handle undo
   const handleUndo = useCallback(() => {
-    socket?.emit('draw_undo');
-  }, [socket]);
+    sendCanvasAction('draw_undo');
+  }, [sendCanvasAction]);
   
   // Handle clear
   const handleClear = useCallback(() => {
-    socket?.emit('draw_clear');
-  }, [socket]);
+    sendCanvasAction('draw_clear');
+  }, [sendCanvasAction]);
   
   // Handle guess submission
   const handleSendMessage = useCallback((guess) => {
@@ -874,6 +898,7 @@ const DrawGame = ({
           )}
           
           {/* Keep the same canvas proportions on every device. */}
+          {drawError && <p role="alert" className="text-sm text-red-300">{drawError}</p>}
           <div className="draw-game-canvas relative rounded-xl sm:rounded-[1.8rem] border border-[#7b43b7] bg-[#1b0d30] p-1.5 sm:p-3 overflow-hidden shadow-[0_30px_80px_rgba(10,8,24,0.35)]">
             <DrawingCanvas
               isDrawer={isDrawer}

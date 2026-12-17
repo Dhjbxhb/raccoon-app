@@ -1,5 +1,8 @@
+from contextlib import asynccontextmanager
+import asyncio
 from fastapi import FastAPI, APIRouter, Request
-from fastapi.responses import Response, JSONResponse
+from fastapi.routing import APIRoute
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
@@ -10,10 +13,100 @@ import os
 import logging
 from pathlib import Path
 import time
+from pymongo.errors import ConnectionFailure, PyMongoError
+from services.db_service import DatabaseService
+from services.db_monitoring import configure_mongo_monitor
+from services.performance_metrics import TimingSummary
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 # auto-deploy pipeline test marker
+
+READINESS_PROBE_TIMEOUT_SECONDS = 1.0
+READINESS_RESULT_TTL_SECONDS = 1.0
+PERFORMANCE_REPORT_DEFAULT_SECONDS = 30
+EVENT_LOOP_SAMPLE_SECONDS = 0.1
+MAX_HTTP_TIMING_GROUPS = 128
+
+
+class PerformanceMonitor:
+    def __init__(self, report_seconds: int):
+        self.report_seconds = report_seconds
+        self.http: dict[tuple[str, int], TimingSummary] = {}
+        self.overflow = TimingSummary()
+        self.loop_lag = TimingSummary()
+        self.realtime: dict[str, TimingSummary] = {}
+        self.mongo = None
+
+    def observe_http(self, request: Request, status: int, duration_ms: float):
+        route = request.scope.get("route")
+        route_template = route.path if isinstance(route, APIRoute) else "<unmatched_or_mounted>"
+        key = (route_template, status)
+        summary = self.http.get(key)
+        if summary is None:
+            if len(self.http) < MAX_HTTP_TIMING_GROUPS:
+                summary = self.http[key] = TimingSummary()
+            else:
+                summary = self.overflow
+        summary.observe(duration_ms)
+
+    def observe_realtime(self, stage: str, duration_ms: float):
+        # Stage names are fixed strings supplied by server handlers.
+        summary = self.realtime.get(stage)
+        if summary is None:
+            summary = self.realtime[stage] = TimingSummary()
+        summary.observe(duration_ms)
+
+    def report(self):
+        if self.mongo is not None:
+            self.mongo.report()
+        if not (self.http or self.overflow.count or self.loop_lag.count or self.realtime):
+            return
+        logger.info(
+            "performance_summary http=%s http_overflow=%s event_loop_lag=%s",
+            [
+                {"route": route, "status": status, **timing.summary()}
+                for (route, status), timing in self.http.items()
+            ],
+            self.overflow.summary(),
+            self.loop_lag.summary(),
+        )
+        if self.realtime:
+            logger.info(
+                "realtime_performance_summary stages=%s",
+                {stage: timing.summary() for stage, timing in self.realtime.items()},
+            )
+            self.realtime.clear()
+        self.http.clear()
+        self.overflow = TimingSummary()
+        self.loop_lag = TimingSummary()
+
+    async def sample_event_loop(self):
+        loop = asyncio.get_running_loop()
+        report_at = loop.time() + self.report_seconds
+        while True:
+            expected = loop.time() + EVENT_LOOP_SAMPLE_SECONDS
+            await asyncio.sleep(EVENT_LOOP_SAMPLE_SECONDS)
+            now = loop.time()
+            self.loop_lag.observe(max(0.0, now - expected) * 1000)
+            if now >= report_at:
+                self.report()
+                report_at = now + self.report_seconds
+
+
+def configure_performance_monitor():
+    if os.getenv("PERFORMANCE_MONITORING_ENABLED", "").strip().lower() != "true":
+        return None
+    try:
+        report_seconds = int(os.getenv(
+            "PERFORMANCE_REPORT_INTERVAL_SECONDS", str(PERFORMANCE_REPORT_DEFAULT_SECONDS)
+        ))
+        if not 1 <= report_seconds <= 300:
+            raise ValueError
+    except ValueError:
+        logger.warning("Invalid performance report interval; using the default")
+        report_seconds = PERFORMANCE_REPORT_DEFAULT_SECONDS
+    return PerformanceMonitor(report_seconds)
 
 # PERFORMANCE: Socket.IO with optimized settings
 sio = socketio.AsyncServer(
@@ -27,9 +120,71 @@ sio = socketio.AsyncServer(
     async_handlers=True  # Async handlers for better concurrency
 )
 
+@asynccontextmanager
+async def lifespan(app):
+    from services.firebase_service import init_firebase
+    from websocket.socket_handlers import register_socket_handlers
+
+    app.state.accepting_traffic = False
+    app.state.readiness_probe = None
+    app.state.performance_monitor = None
+    monitor = configure_performance_monitor()
+    if monitor is not None:
+        monitor.mongo = configure_mongo_monitor()
+    DatabaseService.open_db(monitor=monitor.mongo if monitor is not None else None)
+    try:
+        try:
+            await DatabaseService.ping(timeout=6.0)
+            logger.info("Configured MongoDB is reachable")
+        except (asyncio.TimeoutError, ConnectionFailure):
+            logger.warning("Configured MongoDB is unreachable; retaining the configured client")
+        except PyMongoError:
+            raise RuntimeError("Configured MongoDB rejected the startup probe") from None
+
+        try:
+            init_firebase()
+        except Exception as e:
+            logger.warning(f"Firebase Admin SDK init failed: {e} - Google/Firebase token verification unavailable")
+
+        realtime_enabled = os.getenv("REALTIME_PERFORMANCE_MONITORING_ENABLED", "").strip().lower() == "true"
+        observer = monitor.observe_realtime if monitor is not None and realtime_enabled else None
+        drain_realtime_writes, app.state.revoke_socket_tokens, app.state.force_end_match = await register_socket_handlers(
+            sio, observe_realtime=observer, accepting_traffic=lambda: app.state.accepting_traffic,
+        )
+        logger.info("Socket.IO handlers registered")
+        app.state.performance_monitor = monitor
+        sampler = asyncio.create_task(monitor.sample_event_loop()) if monitor else None
+        app.state.accepting_traffic = True
+        try:
+            yield
+        finally:
+            app.state.accepting_traffic = False
+            app.state.performance_monitor = None
+            if sampler is not None:
+                sampler.cancel()
+                await asyncio.gather(sampler, return_exceptions=True)
+            probe = app.state.readiness_probe
+            if probe is not None and not probe.done():
+                probe.cancel()
+                await asyncio.gather(probe, return_exceptions=True)
+            try:
+                await sio.shutdown()
+            finally:
+                try:
+                    await drain_realtime_writes()
+                finally:
+                    app.state.revoke_socket_tokens = None
+                    app.state.force_end_match = None
+    finally:
+        await DatabaseService.close_db()
+        if monitor is not None:
+            monitor.report()
+
+
 # Create the main FastAPI app with performance settings
 app = FastAPI(
     title="Raccoon API",
+    lifespan=lifespan,
     docs_url=None,  # Disable docs in production for speed
     redoc_url=None,
     openapi_url=None
@@ -42,9 +197,17 @@ app.add_middleware(GZipMiddleware, minimum_size=500)
 class PerformanceMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         start_time = time.perf_counter()
-        response = await call_next(request)
+        monitor = getattr(request.app.state, "performance_monitor", None)
+        try:
+            response = await call_next(request)
+        except Exception:
+            if monitor is not None:
+                monitor.observe_http(request, 500, (time.perf_counter() - start_time) * 1000)
+            raise
         process_time = (time.perf_counter() - start_time) * 1000
         response.headers["X-Process-Time"] = f"{process_time:.2f}ms"
+        if monitor is not None:
+            monitor.observe_http(request, response.status_code, process_time)
         return response
 
 app.add_middleware(PerformanceMiddleware)
@@ -97,6 +260,49 @@ async def root():
 async def health_check():
     return {"status": "healthy", "service": "raccoon-api"}
 
+
+@api_router.get("/health/live")
+async def liveness_check():
+    return JSONResponse({"status": "alive"}, headers={"Cache-Control": "no-store"})
+
+
+async def probe_database_readiness():
+    try:
+        await DatabaseService.ping(timeout=READINESS_PROBE_TIMEOUT_SECONDS)
+        ready = True
+    except (asyncio.TimeoutError, PyMongoError):
+        ready = False
+    return ready, time.monotonic()
+
+
+@api_router.get("/health/ready")
+async def readiness_check(request: Request):
+    state = request.app.state
+    ready = False
+    if getattr(state, "accepting_traffic", False):
+        probe = state.readiness_probe
+        if probe is None or (
+            probe.done()
+            and (
+                probe.cancelled()
+                or probe.exception() is not None
+                or time.monotonic() - probe.result()[1] >= READINESS_RESULT_TTL_SECONDS
+            )
+        ):
+            probe = state.readiness_probe = asyncio.create_task(probe_database_readiness())
+        try:
+            ready, _ = await asyncio.shield(probe)
+        except asyncio.CancelledError:
+            if state.accepting_traffic:
+                raise
+        ready = ready and state.accepting_traffic
+
+    return JSONResponse(
+        {"status": "ready" if ready else "unready"},
+        status_code=200 if ready else 503,
+        headers={"Cache-Control": "no-store"},
+    )
+
 # Include the router in the main app
 app.include_router(api_router)
 
@@ -120,60 +326,6 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
-
-# Register Socket.IO handlers
-@app.on_event("startup")
-async def startup_event():
-    import asyncio
-
-    # Initialize Firebase Admin SDK (for verifying Google/Firebase ID tokens)
-    try:
-        from services.firebase_service import init_firebase
-        init_firebase()
-    except Exception as e:
-        logger.warning(f"Firebase Admin SDK init failed: {e} - Google/Firebase token verification unavailable")
-
-    # Check MongoDB connectivity and setup fallback if needed
-    try:
-        from services.db_service import DatabaseService
-        await asyncio.wait_for(DatabaseService.get_db_async(), timeout=10.0)
-        logger.info("Database connection established")
-    except asyncio.TimeoutError:
-        logger.warning("Database connection check timed out - using default")
-    except Exception as e:
-        logger.warning(f"Database connection check failed: {e} - using default")
-    
-    # Create database indexes (non-blocking)
-    try:
-        from services.db_service import DatabaseService
-        await asyncio.wait_for(DatabaseService.create_indexes(), timeout=10.0)
-        logger.info("Database indexes created")
-    except asyncio.TimeoutError:
-        logger.warning("Database index creation timed out - continuing without indexes")
-    except Exception as e:
-        logger.warning(f"Database index creation failed: {e} - continuing without indexes")
-    
-    # Initialize database (non-blocking)
-    try:
-        from services.db_init_service import initialize_database
-        await asyncio.wait_for(initialize_database(), timeout=15.0)
-        logger.info("Database initialized")
-    except asyncio.TimeoutError:
-        logger.warning("Database initialization timed out - continuing without full init")
-    except Exception as e:
-        logger.warning(f"Database initialization failed: {e} - continuing")
-    
-    # Register socket handlers (critical - must succeed)
-    from websocket.socket_handlers import register_socket_handlers
-    await register_socket_handlers(sio)
-    logger.info("Socket.IO handlers registered")
-
-# Shutdown handler
-@app.on_event("shutdown")
-async def shutdown():
-    from services.db_service import DatabaseService
-    await DatabaseService.close_db()
-    logger.info("Application shutdown complete")
 
 # Combine FastAPI and Socket.IO
 socket_app = socketio.ASGIApp(

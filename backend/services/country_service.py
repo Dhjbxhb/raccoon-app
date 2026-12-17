@@ -1,9 +1,25 @@
-import httpx
-import logging
-from typing import Optional, Dict
 import asyncio
+import logging
+from contextvars import ContextVar
+from typing import Dict
+
+import httpx
 
 logger = logging.getLogger(__name__)
+_geolocation_request = ContextVar('geolocation_request', default=False)
+
+
+def _filter_transport_log(_record: logging.LogRecord) -> bool:
+    return not _geolocation_request.get()
+
+
+# Provider URLs contain the lookup IP. Suppress HTTP client and transport
+# records only while sending a geolocation request in the current context.
+for _logger_name in (
+    'httpx', 'httpcore.connection', 'httpcore.http11', 'httpcore.http2',
+    'httpcore.proxy', 'httpcore.socks',
+):
+    logging.getLogger(_logger_name).addFilter(_filter_transport_log)
 
 # Complete country code to name mapping
 COUNTRY_CODE_TO_NAME = {
@@ -55,22 +71,13 @@ class CountryService:
     NEVER returns empty/unknown - always provides a valid country.
     """
     
-    # List of free IP geolocation APIs (in order of preference)
+    # HTTPS geolocation providers in order of preference.
     PROVIDERS = [
         {
             'name': 'ipapi.co',
             'url': 'https://ipapi.co/{ip}/json/',
             'country_key': 'country_name',
             'code_key': 'country_code',
-            'timeout': 5
-        },
-        {
-            'name': 'ip-api.com',
-            'url': 'http://ip-api.com/json/{ip}?fields=status,country,countryCode',
-            'country_key': 'country',
-            'code_key': 'countryCode',
-            'status_key': 'status',
-            'status_value': 'success',
             'timeout': 5
         },
         {
@@ -184,19 +191,27 @@ class CountryService:
         """
         # Handle private/local IPs - use browser locale or default
         if CountryService._is_private_ip(ip_address):
-            logger.info(f"Private IP detected: {ip_address}, using locale fallback")
-            if browser_locale:
-                result = CountryService.get_country_from_locale(browser_locale)
-                logger.info(f"Using browser locale {browser_locale} -> {result['country']}")
-                return result
-            return CountryService.DEFAULT_COUNTRY
+            return CountryService.get_country_from_locale(browser_locale)
         
-        # Try each provider
-        async with httpx.AsyncClient() as client:
+        try:
+            client = httpx.AsyncClient(verify=True, follow_redirects=False)
+        except (ImportError, OSError, ValueError) as exc:
+            logger.warning("Geolocation HTTPS client unavailable (%s); using local fallback", type(exc).__name__)
+            return CountryService.get_country_from_locale(browser_locale)
+
+        async with client:
             for provider in CountryService.PROVIDERS:
                 try:
                     url = provider['url'].format(ip=ip_address)
-                    response = await client.get(url, timeout=provider['timeout'])
+                    if not url.startswith('https://'):
+                        logger.warning("Skipping a geolocation provider with a non-HTTPS URL")
+                        continue
+
+                    request_context = _geolocation_request.set(True)
+                    try:
+                        response = await client.get(url, timeout=provider['timeout'])
+                    finally:
+                        _geolocation_request.reset(request_context)
                     
                     if response.status_code == 200:
                         data = response.json()
@@ -204,7 +219,7 @@ class CountryService:
                         # Check status if required
                         if 'status_key' in provider:
                             if data.get(provider['status_key']) != provider['status_value']:
-                                logger.warning(f"{provider['name']} returned unsuccessful status for {ip_address}")
+                                logger.warning("Geolocation provider %s returned an unsuccessful status", provider['name'])
                                 continue
                         
                         country = data.get(provider['country_key'])
@@ -212,7 +227,6 @@ class CountryService:
                         
                         if country and country_code:
                             flag = CountryService._country_code_to_flag(country_code)
-                            logger.info(f"Country detected via {provider['name']}: {country} ({country_code}) for IP {ip_address}")
                             return {
                                 'country': country,
                                 'countryCode': country_code.upper(),
@@ -220,20 +234,12 @@ class CountryService:
                             }
                             
                 except httpx.TimeoutException:
-                    logger.warning(f"{provider['name']} timed out for IP {ip_address}")
-                except Exception as e:
-                    logger.warning(f"{provider['name']} error for IP {ip_address}: {e}")
+                    logger.warning("Geolocation provider %s timed out", provider['name'])
+                except Exception as exc:
+                    logger.warning("Geolocation provider %s failed (%s)", provider['name'], type(exc).__name__)
         
-        # All IP providers failed - use browser locale fallback
-        logger.warning(f"All IP geolocation providers failed for {ip_address}, using locale fallback")
-        if browser_locale:
-            result = CountryService.get_country_from_locale(browser_locale)
-            logger.info(f"Fallback to browser locale {browser_locale} -> {result['country']}")
-            return result
-        
-        # Final fallback - return default (never return Unknown)
-        logger.warning("No locale provided, using default country")
-        return CountryService.DEFAULT_COUNTRY
+        logger.warning("Secure geolocation providers unavailable; using local fallback")
+        return CountryService.get_country_from_locale(browser_locale)
     
     @staticmethod
     def get_country_from_ip(ip_address: str, browser_locale: str = None) -> Dict[str, str]:
@@ -242,8 +248,11 @@ class CountryService:
         Uses asyncio to run the async version.
         """
         try:
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return asyncio.run(CountryService.get_country_from_ip_async(ip_address, browser_locale))
+            else:
                 # If loop is already running (e.g., in FastAPI), create task
                 import concurrent.futures
                 with concurrent.futures.ThreadPoolExecutor() as pool:
@@ -252,53 +261,9 @@ class CountryService:
                         CountryService.get_country_from_ip_async(ip_address, browser_locale)
                     )
                     return future.result(timeout=15)
-            else:
-                return loop.run_until_complete(
-                    CountryService.get_country_from_ip_async(ip_address, browser_locale)
-                )
-        except Exception as e:
-            logger.error(f"Error in sync get_country_from_ip: {e}")
-            return CountryService._get_fallback_sync(ip_address, browser_locale)
-    
-    @staticmethod
-    def _get_fallback_sync(ip_address: str, browser_locale: str = None) -> Dict[str, str]:
-        """Synchronous fallback using requests"""
-        import requests
-        
-        if CountryService._is_private_ip(ip_address):
-            if browser_locale:
-                return CountryService.get_country_from_locale(browser_locale)
-            return CountryService.DEFAULT_COUNTRY
-        
-        for provider in CountryService.PROVIDERS:
-            try:
-                url = provider['url'].format(ip=ip_address)
-                response = requests.get(url, timeout=provider['timeout'])
-                
-                if response.status_code == 200:
-                    data = response.json()
-                    
-                    if 'status_key' in provider:
-                        if data.get(provider['status_key']) != provider['status_value']:
-                            continue
-                    
-                    country = data.get(provider['country_key'])
-                    country_code = data.get(provider['code_key'])
-                    
-                    if country and country_code:
-                        flag = CountryService._country_code_to_flag(country_code)
-                        return {
-                            'country': country,
-                            'countryCode': country_code.upper(),
-                            'flag': flag
-                        }
-            except:
-                continue
-        
-        # Fallback to browser locale or default
-        if browser_locale:
+        except Exception as exc:
+            logger.warning("Synchronous geolocation failed (%s); using local fallback", type(exc).__name__)
             return CountryService.get_country_from_locale(browser_locale)
-        return CountryService.DEFAULT_COUNTRY
 
 
 # Helper function for direct API usage

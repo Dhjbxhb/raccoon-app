@@ -47,7 +47,7 @@ const Landing = () => {
                 filter: 'blur(40px)'
               }}
             />
-            <RaccoonLogo size="clamp(140px, 38vw, 200px)" animated />
+            <RaccoonLogo size="clamp(140px, 38vw, 200px)" animated priority />
           </div>
         </div>
 

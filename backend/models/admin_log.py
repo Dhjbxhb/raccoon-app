@@ -23,6 +23,7 @@ class AdminActionType(str, Enum):
     DISMISS_REPORT = "dismiss_report"
     DELETE_MESSAGE = "delete_message"
     WARNING_ISSUED = "warning_issued"
+    SESSION_TERMINATE = "session_terminate"
 
 
 class AdminLog(BaseModel):

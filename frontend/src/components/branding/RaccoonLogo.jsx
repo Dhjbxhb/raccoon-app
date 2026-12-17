@@ -7,7 +7,7 @@ import React from 'react';
  */
 
 // Main Mascot Logo - Uses the actual raccoon character image
-export const RaccoonLogo = ({ size = 120, className = '', animated = false }) => {
+export const RaccoonLogo = ({ size = 120, className = '', animated = false, priority = false }) => {
   return (
     <div 
       className={`relative ${className}`}
@@ -34,18 +34,21 @@ export const RaccoonLogo = ({ size = 120, className = '', animated = false }) =>
             : '0 0 30px rgba(124,58,237,0.3)'
         }}
       >
-        {/* Mascot image - PERFORMANCE: lazy loading */}
-        <img 
-          src="/assets/raccoon-mascot.png" 
-          alt="Raccoon" 
-          className="w-full h-full object-cover"
-          loading="lazy"
-          decoding="async"
-          style={{
-            transform: 'scale(1.15)',
-            objectPosition: 'center 30%'
-          }}
-        />
+        <picture className="contents">
+          <source srcSet="/assets/raccoon-mascot.webp" type="image/webp" />
+          <img
+            src="/assets/raccoon-mascot.png"
+            alt="Raccoon"
+            className="w-full h-full object-cover"
+            loading={priority ? 'eager' : 'lazy'}
+            fetchPriority={priority ? 'high' : undefined}
+            decoding="async"
+            style={{
+              transform: 'scale(1.15)',
+              objectPosition: 'center 30%'
+            }}
+          />
+        </picture>
       </div>
     </div>
   );

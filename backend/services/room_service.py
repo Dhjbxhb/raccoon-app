@@ -191,21 +191,30 @@ def get_room_state(room: dict) -> dict:
         'is_full': len(normalized_room['players']) >= MAX_ROOM_PLAYERS
     }
 
-def start_room_game(room_code: str, game_type: str, player_id: str) -> dict:
-    """Start a game inside the room"""
+def room_game_start_error(room_code: str, player_id: str) -> Optional[str]:
+    """Check room start permission without changing room state."""
     room = active_rooms.get(room_code)
     if not room:
-        return {'error': 'Room not found'}
-
-    normalize_room(room)
+        return 'Room not found'
     
     # Only creator can start games
     creator = next((p for p in room['players'] if p['is_creator']), None)
     if not creator or creator['id'] != player_id:
-        return {'error': 'Only room creator can start games'}
+        return 'Only room creator can start games'
     
     if len(room['players']) < 2:
-        return {'error': 'Need at least 2 players to start a game'}
+        return 'Need at least 2 players to start a game'
+
+    return None
+
+
+def start_room_game(room_code: str, game_type: str, player_id: str) -> dict:
+    """Start a game inside the room"""
+    error = room_game_start_error(room_code, player_id)
+    if error:
+        return {'error': error}
+
+    room = active_rooms[room_code]
     
     room['status'] = 'in_game'
     room['current_game'] = game_type

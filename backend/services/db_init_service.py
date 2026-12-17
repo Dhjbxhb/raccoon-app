@@ -2,7 +2,7 @@
 Database Initialization Service
 
 Creates indexes and initializes collections for the Raccoon app.
-Run this on server startup to ensure database is properly configured.
+Explicit provisioning only, using an approved isolated database.
 """
 
 import logging
@@ -98,81 +98,8 @@ async def create_indexes():
     logger.info("Database indexes creation complete!")
 
 
-async def ensure_admin_user():
-    """Ensure the default admin user exists"""
-    from services.auth_service import AuthService
-    import uuid
-    from datetime import datetime, timezone
-    
-    db = get_database()
-    
-    admin_email = "admin@raccoon.app"
-    existing = await db.users.find_one({"email": admin_email})
-    
-    if not existing:
-        logger.info("Creating default admin user...")
-        admin_user = {
-            "user_id": str(uuid.uuid4()),
-            "email": admin_email,
-            "username": "RaccoonAdmin",
-            "password_hash": AuthService.hash_password("Admin123!"),
-            "login_method": "email",
-            "gender": "any",
-            "country": "United States",
-            "country_code": "US",
-            "country_flag": "🇺🇸",
-            "age_verified": True,
-            "email_verified": True,
-            "profile_completed": True,
-            "account_status": "active",
-            "is_banned": False,
-            "currentSessionId": None,
-            "premium_status": True,
-            "premium_tier": "lifetime",
-            "is_admin": True,
-            "is_moderator": True,
-            "admin_level": 10,
-            "total_sessions": 0,
-            "total_time_spent": 0,
-            "total_matches": 0,
-            "total_messages_sent": 0,
-            "total_reports_received": 0,
-            "total_reports_made": 0,
-            "total_blocks_received": 0,
-            "notifications_enabled": True,
-            "sound_enabled": True,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-            "last_active": datetime.now(timezone.utc).isoformat(),
-            "failed_login_attempts": 0,
-        }
-        await db.users.insert_one(admin_user)
-        logger.info(f"Admin user created: {admin_email}")
-    else:
-        # Ensure admin has all required fields
-        update_fields = {}
-        if not existing.get('is_admin'):
-            update_fields['is_admin'] = True
-        if not existing.get('age_verified'):
-            update_fields['age_verified'] = True
-        if not existing.get('profile_completed'):
-            update_fields['profile_completed'] = True
-        if not existing.get('premium_status'):
-            update_fields['premium_status'] = True
-            update_fields['premium_tier'] = 'lifetime'
-        if 'currentSessionId' not in existing:
-            update_fields['currentSessionId'] = None
-        if existing.get('admin_level', 0) < 10:
-            update_fields['admin_level'] = 10
-        
-        if update_fields:
-            await db.users.update_one({"email": admin_email}, {"$set": update_fields})
-            logger.info("Admin user updated with missing fields")
-
-
 async def initialize_database():
-    """Initialize database with indexes and seed data"""
+    """Initialize an isolated database after opening its configured client."""
     logger.info("Initializing database...")
     await create_indexes()
-    await ensure_admin_user()
     logger.info("Database initialization complete!")

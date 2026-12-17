@@ -8,6 +8,8 @@
  * - ICE configuration options
  */
 
+import { getStoredToken, isTokenValid } from '../utils/auth';
+
 // Free public STUN servers
 const STUN_SERVERS = [
   'stun:stun.l.google.com:19302',
@@ -22,42 +24,81 @@ const STUN_SERVERS = [
 // TURN server configuration - uses short-lived, time-limited credentials
 // fetched from the backend (see backend/routes/turn.py) instead of a
 // permanent static secret, so nothing long-lived is exposed to the client.
-let TURN_SERVERS = [];
-let turnCredentialsFetchedAt = 0;
+let turnSession = null;
 const TURN_CREDENTIALS_REFRESH_MS = 45 * 60 * 1000; // refresh before the 1hr TTL expires
+const TURN_REQUEST_TIMEOUT_MS = 5000;
 
-export const fetchTurnCredentials = async () => {
-  const now = Date.now();
-  if (now - turnCredentialsFetchedAt < TURN_CREDENTIALS_REFRESH_MS && TURN_SERVERS.length > 0) {
-    return TURN_SERVERS;
+const getTurnSession = () => {
+  const token = getStoredToken();
+  if (!isTokenValid(token)) {
+    turnSession = null;
+    return null;
   }
+  if (turnSession?.token !== token) {
+    turnSession = { token, servers: [], refreshAt: 0, expiresAt: 0, pending: null };
+  }
+  return turnSession;
+};
+
+const requestTurnCredentials = async (session) => {
+  const requestedAt = Date.now();
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), TURN_REQUEST_TIMEOUT_MS);
   try {
     const backendUrl = process.env.REACT_APP_BACKEND_URL || '';
-    const response = await fetch(`${backendUrl}/api/turn-credentials`);
+    const response = await fetch(`${backendUrl}/api/turn-credentials`, {
+      headers: { Authorization: `Bearer ${session.token}` },
+      cache: 'no-store',
+      signal: controller.signal
+    });
+    if (response.status === 401 || response.status === 403) {
+      session.servers = [];
+      session.expiresAt = 0;
+    }
+    if (!response.ok) return;
+
     const data = await response.json();
-    if (data.uris && data.username && data.credential) {
-      TURN_SERVERS = data.uris.map((urls) => ({
+    if (getTurnSession() !== session) return;
+    if (Array.isArray(data?.uris) && data.username && data.credential && data.ttl > 0) {
+      session.servers = data.uris.map((urls) => ({
         urls,
         username: data.username,
         credential: data.credential
       }));
-      turnCredentialsFetchedAt = now;
+      session.refreshAt = requestedAt + Math.min(TURN_CREDENTIALS_REFRESH_MS, data.ttl * 1000);
+      session.expiresAt = requestedAt + data.ttl * 1000;
     }
   } catch (err) {
     console.error('Failed to fetch TURN credentials:', err);
+  } finally {
+    clearTimeout(timeout);
   }
-  return TURN_SERVERS;
+};
+
+const getCachedTurnServers = (session) =>
+  session && Date.now() < session.expiresAt ? session.servers : [];
+
+export const fetchTurnCredentials = async () => {
+  const session = getTurnSession();
+  if (!session) return [];
+  if (Date.now() >= session.refreshAt) {
+    session.pending ??= requestTurnCredentials(session).finally(() => {
+      session.pending = null;
+    });
+    await session.pending;
+  }
+  return getTurnSession() === session ? getCachedTurnServers(session) : [];
 };
 
 // Full ICE server configuration - OPTIMIZED FOR SPEED
-// Call fetchTurnCredentials() before this to ensure TURN_SERVERS is populated.
+// Call fetchTurnCredentials() before this to populate the current session's relay servers.
 export const getIceServers = () => ({
   iceServers: [
     // STUN servers for NAT discovery - prioritized by reliability
     ...STUN_SERVERS.slice(0, 3).map(url => ({ urls: url })),
 
     // TURN servers for relay fallback (short-lived credentials)
-    ...TURN_SERVERS
+    ...getCachedTurnServers(getTurnSession())
   ],
   iceCandidatePoolSize: 5,  // Reduced for faster gathering
   iceTransportPolicy: 'all'  // Use all available transports

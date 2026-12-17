@@ -124,7 +124,9 @@ class PremiumGuard:
     async def validate_gender_filter(
         user_id: str, 
         requested_filter: str,
-        is_guest: bool = False
+        is_guest: bool = False,
+        *,
+        filter_entitlement: Optional[bool] = None,
     ) -> Tuple[bool, str, str]:
         """
         Validate gender filter selection.
@@ -132,10 +134,11 @@ class PremiumGuard:
         Returns: (allowed, message, effective_filter)
         - If not premium and requesting non-'any', returns 'any' as effective filter
         """
-        is_premium, _ = await PremiumGuard.check_premium_status(user_id, is_guest)
+        if is_guest or filter_entitlement is None:
+            filter_entitlement, _ = await PremiumGuard.check_premium_status(user_id, is_guest)
         free_value = PREMIUM_FEATURES[PremiumFeature.GENDER_FILTER]["free_value"]
         
-        if is_premium:
+        if filter_entitlement:
             return True, "Premium filter applied", requested_filter
         
         if requested_filter == free_value:
@@ -148,7 +151,9 @@ class PremiumGuard:
     async def validate_country_filter(
         user_id: str,
         requested_filter: str,
-        is_guest: bool = False
+        is_guest: bool = False,
+        *,
+        filter_entitlement: Optional[bool] = None,
     ) -> Tuple[bool, str, str]:
         """
         Validate continent filter selection (one of CONTINENTS, or 'ANY'/Worldwide).
@@ -163,9 +168,10 @@ class PremiumGuard:
         if requested_filter != free_value and requested_filter not in CONTINENTS:
             return False, f"Invalid continent. Using '{free_value}' instead.", free_value
 
-        is_premium, _ = await PremiumGuard.check_premium_status(user_id, is_guest)
+        if is_guest or filter_entitlement is None:
+            filter_entitlement, _ = await PremiumGuard.check_premium_status(user_id, is_guest)
 
-        if is_premium:
+        if filter_entitlement:
             return True, "Premium filter applied", requested_filter
 
         if requested_filter == free_value:

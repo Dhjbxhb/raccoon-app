@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSocket } from '@/contexts/SocketContext';
@@ -38,6 +38,14 @@ const PrivateRoom = () => {
   const [copied, setCopied] = useState(false);
   const [loading, setLoading] = useState(false);
   const [roomMessage, setRoomMessage] = useState('');
+  const pendingJoin = useRef(null);
+
+  const clearPendingJoin = useCallback(() => {
+    if (pendingJoin.current) {
+      clearTimeout(pendingJoin.current.timeout);
+      pendingJoin.current = null;
+    }
+  }, []);
   
   // Premium status - from backend's computed is_premium field
   const isPremium = user?.is_premium === true;
@@ -55,6 +63,7 @@ const PrivateRoom = () => {
   
   // Socket event handlers
   useEffect(() => {
+    setLoading(false);
     if (!socket) return;
     
     const handleRoomCreated = (data) => {
@@ -67,6 +76,11 @@ const PrivateRoom = () => {
     const handleRoomUpdated = (data) => {
       console.log('[ROOM] Updated:', data);
       setRoom(data);
+      if (pendingJoin.current && pendingJoin.current.code === data?.code) {
+        clearPendingJoin();
+        setLoading(false);
+        setMode('room');
+      }
     };
     
     const handlePlayerJoined = (data) => {
@@ -82,6 +96,8 @@ const PrivateRoom = () => {
     
     const handleRoomLeft = () => {
       console.log('[ROOM] Left room');
+      clearPendingJoin();
+      setLoading(false);
       setRoom(null);
       setMode('menu');
     };
@@ -89,6 +105,7 @@ const PrivateRoom = () => {
     const handleRoomError = (data) => {
       console.error('[ROOM] Error:', data.message);
       toast.error(data.message);
+      clearPendingJoin();
       setLoading(false);
     };
     
@@ -105,14 +122,14 @@ const PrivateRoom = () => {
     socket.on('room_error', handleRoomError);
     socket.on('room_game_started', handleGameStarted);
     
-    // Check if already in a room
-    socket.emit('get_room_state');
-    socket.on('room_state', (data) => {
+    const handleRoomState = (data) => {
       if (data) {
-        setRoom(data);
+        handleRoomUpdated(data);
         setMode('room');
       }
-    });
+    };
+    socket.on('room_state', handleRoomState);
+    socket.emit('get_room_state');
     
     return () => {
       socket.off('room_created', handleRoomCreated);
@@ -122,9 +139,10 @@ const PrivateRoom = () => {
       socket.off('room_left', handleRoomLeft);
       socket.off('room_error', handleRoomError);
       socket.off('room_game_started', handleGameStarted);
-      socket.off('room_state');
+      socket.off('room_state', handleRoomState);
+      clearPendingJoin();
     };
-  }, [socket, navigate]);
+  }, [socket, clearPendingJoin]);
   
   // Create room
   const handleCreate = useCallback(() => {
@@ -135,17 +153,19 @@ const PrivateRoom = () => {
   
   // Join room
   const handleJoin = useCallback(() => {
-    if (!socket || !joinCode.trim()) return;
+    if (!socket || !joinCode.trim() || pendingJoin.current) return;
+    const code = joinCode.toUpperCase();
+    const join = {
+      code,
+      timeout: setTimeout(() => {
+        if (pendingJoin.current !== join) return;
+        pendingJoin.current = null;
+        setLoading(false);
+      }, 3000),
+    };
+    pendingJoin.current = join;
     setLoading(true);
-    socket.emit('join_room', { code: joinCode.toUpperCase() });
-    
-    // Handle join response
-    const timeout = setTimeout(() => setLoading(false), 3000);
-    socket.once('room_updated', () => {
-      clearTimeout(timeout);
-      setLoading(false);
-      setMode('room');
-    });
+    socket.emit('join_room', { code });
   }, [socket, joinCode]);
   
   // Leave room
@@ -153,7 +173,7 @@ const PrivateRoom = () => {
     if (!socket) return;
     socket.emit('leave_room');
     resetRoomGameState();
-  }, [socket]);
+  }, [socket, resetRoomGameState]);
 
   const handleEndRoomGame = useCallback(() => {
     if (!socket) return;
@@ -170,13 +190,13 @@ const PrivateRoom = () => {
   
   // Copy room code
   const handleCopyCode = useCallback(() => {
-    if (room?.code) {
-      navigator.clipboard.writeText(room.code);
+    if (activeRoom?.code) {
+      navigator.clipboard.writeText(activeRoom.code);
       setCopied(true);
       toast.success('Code copied!');
       setTimeout(() => setCopied(false), 2000);
     }
-  }, [room]);
+  }, [activeRoom]);
   
   // Start game
   const handleStartGame = useCallback((gameType) => {
@@ -382,12 +402,12 @@ const PrivateRoom = () => {
               {/* Player Count */}
               <div className="flex items-center justify-center gap-2 text-gray-400" data-testid="room-player-count">
                 <Users size={18} />
-                <span>{playerCount}/{room.max_players || 2} Players</span>
+                <span>{playerCount}/{activeRoom.max_players || 2} Players</span>
               </div>
               
               {/* Status */}
               <p className="mt-2 text-sm">
-                {room.status === 'waiting' && (
+                {activeRoom.status === 'waiting' && (
                   <span className="text-yellow-400">
                     {isRoomReady ? 'Room full and ready.' : 'Waiting for 1 more player...'}
                   </span>

@@ -20,60 +20,38 @@ class BanService:
         
         Returns: (is_banned, ban_reason, ban_expires_at)
         """
-        if is_guest:
-            collection = get_guests_collection()
-            user = await collection.find_one({'guest_id': user_id}, {'_id': 0})
-        else:
-            collection = get_users_collection()
-            user = await collection.find_one({'user_id': user_id}, {'_id': 0})
-        
-        if not user:
+        collection = get_guests_collection() if is_guest else get_users_collection()
+        account = {'guest_id' if is_guest else 'user_id': user_id}
+        user = await collection.find_one(account, {'_id': 0})
+        if not user or not user.get('is_banned'):
             return False, None, None
-        
-        is_banned = user.get('is_banned', False)
-        ban_reason = user.get('ban_reason')
+
         ban_expires_at = user.get('ban_expires_at')
-        
-        if not is_banned:
-            return False, None, None
-        
-        # Check if temp ban has expired
         if ban_expires_at:
             try:
                 expiry = datetime.fromisoformat(ban_expires_at.replace('Z', '+00:00'))
-                if datetime.now(timezone.utc) > expiry:
-                    # Temp ban expired - auto-unban
-                    await BanService.auto_unban(user_id, is_guest)
+            except (AttributeError, ValueError):
+                return True, user.get('ban_reason'), ban_expires_at
+            now = datetime.now(timezone.utc)
+            if expiry.tzinfo is not None and now > expiry:
+                result = await collection.update_one(
+                    {**account, 'is_banned': True, 'ban_expires_at': ban_expires_at,
+                     'banned_at': user.get('banned_at')},
+                    {'$set': {
+                        'is_banned': False,
+                        'ban_reason': None,
+                        'ban_expires_at': None,
+                        'auto_unbanned_at': now.isoformat(),
+                    }},
+                )
+                if result.matched_count:
                     return False, None, None
-            except (ValueError, TypeError):
-                pass
-        
-        return True, ban_reason, ban_expires_at
-    
-    @staticmethod
-    async def auto_unban(user_id: str, is_guest: bool = False) -> bool:
-        """
-        Automatically unban a user when their temp ban expires.
-        Called internally when checking ban status.
-        """
-        if is_guest:
-            collection = get_guests_collection()
-            id_field = 'guest_id'
-        else:
-            collection = get_users_collection()
-            id_field = 'user_id'
-        
-        result = await collection.update_one(
-            {id_field: user_id},
-            {'$set': {
-                'is_banned': False,
-                'ban_reason': None,
-                'ban_expires_at': None,
-                'auto_unbanned_at': datetime.now(timezone.utc).isoformat()
-            }}
-        )
-        
-        return result.modified_count > 0
+                # A concurrent ban or unban now owns the decision.
+                user = await collection.find_one(account, {'_id': 0})
+                if not user or not user.get('is_banned'):
+                    return False, None, None
+
+        return True, user.get('ban_reason'), user.get('ban_expires_at')
     
     @staticmethod
     async def ban_user(

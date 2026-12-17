@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Header, Query, Request
 from pydantic import BaseModel
 from typing import Optional, List
 from datetime import datetime, timezone, timedelta
-from services.auth_service import AuthService
+from services.auth_service import AuthService, token_is_current, token_issued_at
 from services.db_service import (
     get_users_collection, get_guests_collection, get_matches_collection, 
     get_messages_collection, get_reports_collection, get_sessions_collection
@@ -71,8 +71,7 @@ async def get_current_admin(authorization: Optional[str] = Header(None)):
     if not admin_user:
         raise HTTPException(status_code=401, detail="Account no longer exists")
 
-    token_valid_after = admin_user.get('token_valid_after')
-    if token_valid_after and payload.get('iat', 0) < token_valid_after:
+    if not token_is_current(token_issued_at(payload), admin_user.get('token_valid_after')):
         raise HTTPException(status_code=401, detail="Session has been logged out, please sign in again")
 
     if not admin_user.get('is_admin', False):
@@ -911,53 +910,43 @@ async def get_users_growth(admin = Depends(get_current_admin), days: int = Query
 
 @router.get("/charts/activity")
 async def get_activity_chart(admin = Depends(get_current_admin), hours: int = Query(24, ge=1, le=48)):
-    """Get hourly activity data for charts"""
-    users_collection = get_users_collection()
-    guests_collection = get_guests_collection()
-    matches_collection = get_matches_collection()
+    """Get hourly activity data for charts."""
+    series = (
+        (get_users_collection(), 'last_active', 'active_users'),
+        (get_guests_collection(), 'last_active', 'active_guests'),
+        (get_matches_collection(), 'created_at', 'matches'),
+    )
     messages_collection = get_messages_collection()
-    
-    now = datetime.now(timezone.utc)
-    data = []
-    
-    for i in range(hours - 1, -1, -1):
-        hour_start = (now - timedelta(hours=i)).replace(minute=0, second=0, microsecond=0)
-        hour_end = hour_start + timedelta(hours=1)
-        
-        active_users = await users_collection.count_documents({
-            'last_active': {
-                '$gte': hour_start.isoformat(),
-                '$lt': hour_end.isoformat()
-            }
+    current_hour = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    first_hour = current_hour - timedelta(hours=hours - 1)
+    hour_starts = [first_hour + timedelta(hours=i) for i in range(hours)]
+    boundaries = [hour.isoformat() for hour in hour_starts] + [
+        (current_hour + timedelta(hours=1)).isoformat()
+    ]
+    data = [{'time': hour.strftime('%H:%M'), 'hour': hour.hour} for hour in hour_starts]
+
+    for collection, field, key in series:
+        rows = await collection.aggregate([
+            {'$match': {field: {'$gte': boundaries[0], '$lt': boundaries[-1]}}},
+            {'$bucket': {
+                'groupBy': {'$cond': [{'$isArray': f'${field}'}, None, f'${field}']},
+                'boundaries': boundaries,
+                'default': 'unbucketed',
+            }},
+        ]).to_list(length=hours + 1)
+        counts = {row['_id']: row['count'] for row in rows}
+        for point, start, end in zip(data, boundaries, boundaries[1:]):
+            if 'unbucketed' in counts:
+                # A legacy timestamp array can satisfy more than one hourly query.
+                point[key] = await collection.count_documents({field: {'$gte': start, '$lt': end}})
+            else:
+                point[key] = counts.get(start, 0)
+
+    for point, start, end in zip(data, boundaries, boundaries[1:]):
+        point['messages'] = await messages_collection.count_documents({
+            'timestamp': {'$gte': start, '$lt': end},
         })
-        active_guests = await guests_collection.count_documents({
-            'last_active': {
-                '$gte': hour_start.isoformat(),
-                '$lt': hour_end.isoformat()
-            }
-        })
-        matches = await matches_collection.count_documents({
-            'created_at': {
-                '$gte': hour_start.isoformat(),
-                '$lt': hour_end.isoformat()
-            }
-        })
-        messages = await messages_collection.count_documents({
-            'timestamp': {
-                '$gte': hour_start.isoformat(),
-                '$lt': hour_end.isoformat()
-            }
-        })
-        
-        data.append({
-            'time': hour_start.strftime('%H:%M'),
-            'hour': hour_start.hour,
-            'active_users': active_users,
-            'active_guests': active_guests,
-            'matches': matches,
-            'messages': messages
-        })
-    
+
     return {'data': data, 'hours': hours}
 
 
@@ -1044,55 +1033,104 @@ async def get_system_health(admin = Depends(get_current_admin)):
 # LIVE SESSIONS
 # ============================================
 
+def _session_start_microseconds(field: str) -> dict:
+    """Build a MongoDB expression for a BSON Date or ISO session timestamp."""
+    timestamp = f'${field}'
+    iso_timestamp = (
+        r'^((?!0000)[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2})'
+        r'(?:(:[0-9]{2})(?:\.([0-9]{1,6}))?)?(Z|[+-](?:[01][0-9]|2[0-3]):?[0-5][0-9])?\z'
+    )
+    # Parse whole seconds first because BSON Date conversion can round fractions near the epoch.
+    whole_seconds = {'$convert': {
+        'input': {'$concat': [
+            {'$arrayElemAt': ['$$iso.captures', 0]},
+            {'$ifNull': [{'$arrayElemAt': ['$$iso.captures', 1]}, ':00']},
+            {'$ifNull': [{'$arrayElemAt': ['$$iso.captures', 3]}, 'Z']},
+        ]},
+        'to': 'date',
+        'onError': None,
+        'onNull': None,
+    }}
+    fractional_microseconds = {'$toInt': {'$substrBytes': [{'$concat': [
+        {'$ifNull': [{'$arrayElemAt': ['$$iso.captures', 2]}, '']}, '000000',
+    ]}, 0, 6]}}
+    return {'$switch': {
+        'branches': [
+            {'case': {'$eq': [{'$type': timestamp}, 'date']},
+             'then': {'$multiply': [{'$toLong': timestamp}, 1000]}},
+            {'case': {'$eq': [{'$type': timestamp}, 'string']}, 'then': {'$let': {
+                'vars': {'iso': {'$regexFind': {'input': timestamp, 'regex': iso_timestamp}}},
+                'in': {'$cond': [
+                    {'$ne': ['$$iso', None]},
+                    {'$add': [{'$multiply': [{'$toLong': whole_seconds}, 1000]}, fractional_microseconds]},
+                    None,
+                ]},
+            }}},
+        ],
+        'default': None,
+    }}
+
+
 @router.get("/sessions/live")
 async def get_live_sessions(admin = Depends(get_current_admin), limit: int = Query(20, ge=1, le=100)):
-    """Get currently active sessions"""
-    sessions_collection = get_sessions_collection()
-    
-    # Get recent active sessions
-    sessions = await sessions_collection.find(
-        {'status': {'$in': ['active', 'searching']}},
-        {'_id': 0}
-    ).sort('started_at', -1).limit(limit).to_list(limit)
-    
-    # Calculate duration for each session
+    """Get currently active sessions."""
+    rows = await get_sessions_collection().aggregate([
+        {'$match': {'status': {'$in': ['active', 'searching']}}},
+        {'$project': {
+            '_id': 0,
+            'session': '$$ROOT',
+            'start_microseconds': {'$ifNull': [
+                _session_start_microseconds('start_time'),
+                _session_start_microseconds('started_at'),
+            ]},
+        }},
+        {'$sort': {'start_microseconds': -1, 'session._id': 1}},
+        {'$limit': limit},
+        {'$unset': 'session._id'},
+    ]).to_list(limit)
+
+    sessions = []
     now = datetime.now(timezone.utc)
-    for session in sessions:
-        if session.get('started_at'):
-            try:
-                started = datetime.fromisoformat(session['started_at'].replace('Z', '+00:00'))
-                duration_seconds = (now - started).total_seconds()
-                session['duration_minutes'] = round(duration_seconds / 60, 1)
-            except (ValueError, TypeError):
-                session['duration_minutes'] = 0
-    
+    now_microseconds = (now - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
+    for row in rows:
+        session = row['session']
+        started = row['start_microseconds']
+        if started is not None:
+            session['duration_minutes'] = round(max(0, now_microseconds - started) / 60_000_000, 1)
+        elif session.get('start_time') or session.get('started_at'):
+            session['duration_minutes'] = 0
+        sessions.append(session)
+
     return {'sessions': sessions, 'count': len(sessions)}
 
 
 @router.post("/sessions/{session_id}/disconnect")
-async def disconnect_session(session_id: str, admin = Depends(get_current_admin)):
-    """Force disconnect a session"""
-    sessions_collection = get_sessions_collection()
-    
-    result = await sessions_collection.update_one(
-        {'session_id': session_id},
-        {'$set': {
-            'status': 'ended',
-            'ended_at': datetime.now(timezone.utc).isoformat(),
-            'end_reason': 'admin_disconnect'
-        }}
-    )
-    
-    if result.modified_count == 0:
+async def disconnect_session(session_id: str, request: Request, admin = Depends(get_current_admin)):
+    """End an exact match without disconnecting the participants' sockets."""
+    force_end_match = getattr(request.app.state, 'force_end_match', None)
+    if force_end_match is None:
+        raise HTTPException(status_code=503, detail="Session disconnect unavailable")
+
+    async def audit(ended_by):
+        if await admin_log_service.get_collection().find_one(
+            {'action_type': AdminActionType.SESSION_TERMINATE.value, 'target_id': session_id, 'target_type': 'session'},
+            {'_id': 1},
+        ):
+            return
+        admin_username = admin.get('username', 'Admin')
+        if ended_by != admin['user_id']:
+            original_admin = await get_users_collection().find_one({'user_id': ended_by}, {'username': 1})
+            admin_username = (original_admin or {}).get('username', 'Admin')
+        await admin_log_service.log_action(
+            action_type=AdminActionType.SESSION_TERMINATE,
+            admin_id=ended_by,
+            admin_username=admin_username,
+            target_id=session_id,
+            target_type='session',
+            details={'reason': 'Admin forced disconnect'},
+        )
+
+    if not await force_end_match(session_id, admin['user_id'], audit):
         raise HTTPException(status_code=404, detail="Session not found")
-    
-    # Log admin action
-    await admin_log_service.log_action(
-        admin_id=admin['user_id'],
-        admin_username=admin.get('username', 'Admin'),
-        action=AdminActionType.SESSION_TERMINATE,
-        target_id=session_id,
-        details={'reason': 'Admin forced disconnect'}
-    )
-    
+
     return {'success': True, 'session_id': session_id}

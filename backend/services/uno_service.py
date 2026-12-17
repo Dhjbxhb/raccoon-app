@@ -4,11 +4,24 @@ Full multiplayer sync with room-based state management
 """
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime, timezone
+from dataclasses import dataclass, field
+from weakref import WeakValueDictionary
 import logging
 import uuid
 import random
 
 logger = logging.getLogger(__name__)
+
+
+class UnoStartToken:
+    """Identifies the start window a request entered before authorization."""
+
+
+@dataclass
+class UnoStartClaim:
+    game_id: str
+    started_by: str
+    announced_to: dict[str, str] = field(default_factory=dict)
 
 # ============================================================
 # UNO CARD DEFINITIONS
@@ -131,8 +144,48 @@ class UnoGameService:
     def __init__(self):
         self.active_games: Dict[str, dict] = {}
         self.uno_called: Dict[str, set] = {}  # Track UNO calls per session
+        self._start_tokens: WeakValueDictionary[str, UnoStartToken] = WeakValueDictionary()
         self.STARTING_HAND_SIZE = 7
         self.UNO_PENALTY_CARDS = 2
+
+    def start_token(self, session_id: str) -> UnoStartToken:
+        token = self._start_tokens.get(session_id)
+        if token is None:
+            token = UnoStartToken()
+            self._start_tokens[session_id] = token
+        return token
+
+    def can_start(self, session_id: str, token: UnoStartToken) -> bool:
+        return self._start_tokens.get(session_id) is token
+
+    def claim_start(
+        self, session_id: str, token: UnoStartToken, players: tuple[dict, dict], started_by: str,
+    ) -> tuple[Optional[UnoStartClaim], bool]:
+        """Claim and deal in one synchronous transition on the Socket.IO event loop."""
+        if not self.can_start(session_id, token):
+            return None, False
+        player1, player2 = players
+        game = self.active_games.get(session_id)
+        if game and game['status'] == 'active':
+            if {game['player1_id'], game['player2_id']} != {player1['user_id'], player2['user_id']}:
+                return None, False
+            return game.get('_start_claim'), False
+
+        state = self.create_game(
+            session_id, player1['user_id'], player2['user_id'],
+            player1.get('username', 'Player 1'), player2.get('username', 'Player 2'),
+        )
+        claim = UnoStartClaim(state['game_id'], started_by)
+        self.active_games[session_id]['_start_claim'] = claim
+        return claim, True
+
+    def is_current_start(self, session_id: str, claim: UnoStartClaim) -> bool:
+        game = self.active_games.get(session_id)
+        return bool(game and game['status'] == 'active' and game.get('_start_claim') is claim)
+
+    def has_active_game(self, session_id: str) -> bool:
+        game = self.active_games.get(session_id)
+        return game is not None and game['status'] == 'active'
     
     def create_game(self, session_id: str, player1_id: str, player2_id: str,
                     player1_username: str = "Player 1", player2_username: str = "Player 2") -> dict:
@@ -189,12 +242,14 @@ class UnoGameService:
             'updated_at': datetime.now(timezone.utc).isoformat()
         }
         
+        state = self._get_public_state(game)
         self.active_games[session_id] = game
         self.uno_called[session_id] = set()
+        self._start_tokens.pop(session_id, None)
         
         logger.info(f"UNO game created for session {session_id}")
         
-        return self._get_public_state(game)
+        return state
     
     def get_game(self, session_id: str) -> Optional[dict]:
         """Get current game state"""
@@ -206,7 +261,7 @@ class UnoGameService:
     def get_player_state(self, session_id: str, player_id: str) -> Optional[dict]:
         """Get game state from a specific player's perspective"""
         game = self.active_games.get(session_id)
-        if not game:
+        if not game or player_id not in (game['player1_id'], game['player2_id']):
             return None
         
         is_player1 = player_id == game['player1_id']
@@ -319,6 +374,7 @@ class UnoGameService:
         # Check for winner
         if len(hand) == 0:
             game['status'] = 'finished'
+            self._start_tokens.pop(session_id, None)
             game['winner_id'] = player_id
             game['winner_username'] = game['player1_username'] if is_player1 else game['player2_username']
         
@@ -458,6 +514,7 @@ class UnoGameService:
     
     def end_game(self, session_id: str) -> Optional[dict]:
         """End and cleanup game"""
+        self._start_tokens.pop(session_id, None)
         game = self.active_games.pop(session_id, None)
         self.uno_called.pop(session_id, None)
         

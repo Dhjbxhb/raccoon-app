@@ -64,7 +64,8 @@ class TestPartnerProfileFieldsSurviveQueue:
         return the same enriched snapshot, not a stripped-down one."""
         queue = MatchingQueue()
         queue.add_to_queue('carol', make_user('carol', date_of_birth='1995-03-10'), gender_filter='any', country_filter='ANY')
-        queue.add_to_queue('dave', make_user('dave', avatar_url='/api/static/avatars/dave.jpg'), gender_filter='any', country_filter='ANY')
+        match = queue.add_to_queue('dave', make_user('dave', avatar_url='/api/static/avatars/dave.jpg'), gender_filter='any', country_filter='ANY')
+        assert queue.commit_reservation(match['session_id'])
 
         session = queue.get_session('carol')
         assert session is not None

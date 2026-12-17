@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
@@ -14,6 +14,7 @@ import AdminActionLogs from '@/components/admin/AdminActionLogs';
 import '@/styles/admin.css';
 
 const API_URL = process.env.REACT_APP_BACKEND_URL;
+const getToken = () => localStorage.getItem('raccoon_token');
 
 // Tab components
 const tabs = [
@@ -77,26 +78,59 @@ const Admin = () => {
     }
   }, [user, navigate]);
 
-  const getToken = () => localStorage.getItem('raccoon_token');
+  const pendingReads = useRef(new Map());
+  const cancelRead = useCallback((key) => {
+    const pending = pendingReads.current.get(key);
+    if (pending) {
+      pendingReads.current.delete(key);
+      pending.controller.abort();
+    }
+  }, []);
 
-  // Fetch dashboard stats
-  const fetchDashboard = useCallback(async () => {
+  useEffect(() => {
+    const reads = pendingReads.current;
+    return () => {
+      reads.forEach(({ controller }) => controller.abort());
+      reads.clear();
+    };
+  }, []);
+
+  const readPanel = useCallback(async (key, path, apply, options = {}) => {
+    const token = getToken();
+    const previous = pendingReads.current.get(key);
+    if (options.skipPending && previous?.token === token) return;
+    cancelRead(key);
+    const controller = new AbortController();
+    const pending = { controller, token };
+    pendingReads.current.set(key, pending);
+    const isCurrent = () => pendingReads.current.get(key) === pending && token === getToken();
     try {
-      const response = await fetch(`${API_URL}/api/admin/dashboard`, {
-        headers: { 'Authorization': `Bearer ${getToken()}` }
+      const response = await fetch(`${API_URL}/api/admin/${path}`, {
+        headers: { 'Authorization': `Bearer ${token}` },
+        signal: controller.signal,
       });
       if (response.ok) {
         const data = await response.json();
-        setDashboardStats(data);
-      } else if (response.status === 403) {
-        setAccessDenied(true);
+        if (isCurrent()) apply(data);
+      } else if (response.status === 403 && isCurrent()) {
+        options.onForbidden?.();
       }
-    } catch (error) {
-      console.error('Error fetching dashboard:', error);
+    } catch {
+      if (!controller.signal.aborted) console.error('Admin request failed:', key);
     } finally {
-      setLoading(false);
+      if (pendingReads.current.get(key) === pending) {
+        pendingReads.current.delete(key);
+        if (token === getToken()) options.onSettled?.();
+      }
     }
-  }, []);
+  }, [cancelRead]);
+
+  // Fetch dashboard stats
+  const fetchDashboard = useCallback((skipPending = true) => readPanel('dashboard', 'dashboard', setDashboardStats, {
+    skipPending,
+    onForbidden: () => setAccessDenied(true),
+    onSettled: () => setLoading(false),
+  }), [readPanel]);
 
   // Fetch charts data
   const fetchChartsData = useCallback(async () => {
@@ -145,43 +179,24 @@ const Admin = () => {
   }, []);
 
   // Fetch live sessions
-  const fetchLiveSessions = useCallback(async () => {
-    try {
-      const response = await fetch(`${API_URL}/api/admin/sessions/live?limit=10`, {
-        headers: { 'Authorization': `Bearer ${getToken()}` }
-      });
-      if (response.ok) {
-        const data = await response.json();
-        setLiveSessions(data.sessions || []);
-      }
-    } catch (error) {
-      console.error('Error fetching live sessions:', error);
-    }
-  }, []);
+  const fetchLiveSessions = useCallback(() =>
+    readPanel('liveSessions', 'sessions/live?limit=10', (data) => setLiveSessions(data.sessions || []), {
+      skipPending: true,
+    }), [readPanel]);
 
   // Fetch users
-  const fetchUsers = useCallback(async (page = 1) => {
-    try {
-      const params = new URLSearchParams({
-        page: page.toString(),
-        limit: '20',
-        filter: usersFilter,
-        ...(searchQuery && { search: searchQuery })
-      });
-      
-      const response = await fetch(`${API_URL}/api/admin/users?${params}`, {
-        headers: { 'Authorization': `Bearer ${getToken()}` }
-      });
-      
-      if (response.ok) {
-        const data = await response.json();
-        setUsers(data.users);
-        setUsersPagination(data.pagination);
-      }
-    } catch (error) {
-      console.error('Error fetching users:', error);
-    }
-  }, [usersFilter, searchQuery]);
+  const fetchUsers = useCallback((page = 1) => {
+    const params = new URLSearchParams({
+      page: page.toString(),
+      limit: '20',
+      filter: usersFilter,
+      ...(searchQuery && { search: searchQuery })
+    });
+    return readPanel('users', `users?${params}`, (data) => {
+      setUsers(data.users);
+      setUsersPagination(data.pagination);
+    });
+  }, [readPanel, usersFilter, searchQuery]);
 
   // Fetch user details
   const fetchUserDetails = async (userId) => {
@@ -199,42 +214,22 @@ const Admin = () => {
   };
 
   // Fetch reports
-  const fetchReports = useCallback(async (page = 1) => {
-    try {
-      const params = new URLSearchParams({
-        page: page.toString(),
-        limit: '20',
-        ...(reportsFilter && { status: reportsFilter })
-      });
-      
-      const response = await fetch(`${API_URL}/api/admin/reports?${params}`, {
-        headers: { 'Authorization': `Bearer ${getToken()}` }
-      });
-      
-      if (response.ok) {
-        const data = await response.json();
-        setReports(data.reports);
-        setReportsPagination(data.pagination);
-      }
-    } catch (error) {
-      console.error('Error fetching reports:', error);
-    }
-  }, [reportsFilter]);
+  const fetchReports = useCallback((page = 1) => {
+    const params = new URLSearchParams({
+      page: page.toString(),
+      limit: '20',
+      ...(reportsFilter && { status: reportsFilter })
+    });
+    return readPanel('reports', `reports?${params}`, (data) => {
+      setReports(data.reports);
+      setReportsPagination(data.pagination);
+    });
+  }, [readPanel, reportsFilter]);
 
   // Fetch premium users
-  const fetchPremiumUsers = useCallback(async () => {
-    try {
-      const response = await fetch(`${API_URL}/api/admin/premium?filter=${premiumFilter}`, {
-        headers: { 'Authorization': `Bearer ${getToken()}` }
-      });
-      if (response.ok) {
-        const data = await response.json();
-        setPremiumUsers(data.users);
-      }
-    } catch (error) {
-      console.error('Error fetching premium users:', error);
-    }
-  }, [premiumFilter]);
+  const fetchPremiumUsers = useCallback(() => (
+    readPanel('premium', `premium?filter=${premiumFilter}`, (data) => setPremiumUsers(data.users))
+  ), [readPanel, premiumFilter]);
 
   // Fetch matches
   const fetchMatches = useCallback(async (page = 1) => {
@@ -345,35 +340,38 @@ const Admin = () => {
     }
   };
 
-  // Load data based on active tab
+  // Each tab owns its initial read and its filter changes.
   useEffect(() => {
     if (!user?.is_admin) return;
-    
-    setLoading(true);
+
+    setLoading(activeTab === 'dashboard');
     switch (activeTab) {
       case 'dashboard':
         fetchDashboard();
         fetchChartsData();
         fetchSystemHealth();
         fetchLiveSessions();
-        break;
+        return () => {
+          cancelRead('dashboard');
+          cancelRead('liveSessions');
+        };
       case 'users':
         fetchUsers();
-        break;
+        return () => cancelRead('users');
       case 'reports':
         fetchReports();
-        break;
+        return () => cancelRead('reports');
       case 'premium':
         fetchPremiumUsers();
-        break;
+        return () => cancelRead('premium');
       case 'matches':
         fetchMatches();
         fetchLiveSessions();
-        break;
+        return () => cancelRead('liveSessions');
       default:
-        setLoading(false);
+        return;
     }
-  }, [activeTab, user, fetchDashboard, fetchChartsData, fetchSystemHealth, fetchLiveSessions, fetchUsers, fetchReports, fetchPremiumUsers, fetchMatches]);
+  }, [activeTab, user, cancelRead, fetchDashboard, fetchChartsData, fetchSystemHealth, fetchLiveSessions, fetchUsers, fetchReports, fetchPremiumUsers, fetchMatches]);
 
   // Auto-refresh dashboard every 30 seconds
   useEffect(() => {
@@ -386,19 +384,6 @@ const Admin = () => {
     
     return () => clearInterval(interval);
   }, [activeTab, user, fetchDashboard, fetchLiveSessions]);
-
-  // Refetch on filter changes
-  useEffect(() => {
-    if (activeTab === 'users' && user?.is_admin) fetchUsers();
-  }, [usersFilter, searchQuery, activeTab, user, fetchUsers]);
-
-  useEffect(() => {
-    if (activeTab === 'reports' && user?.is_admin) fetchReports();
-  }, [reportsFilter, activeTab, user, fetchReports]);
-
-  useEffect(() => {
-    if (activeTab === 'premium' && user?.is_admin) fetchPremiumUsers();
-  }, [premiumFilter, activeTab, user, fetchPremiumUsers]);
 
   if (!user) return null;
 
@@ -556,7 +541,7 @@ const Admin = () => {
                 <button
                   onClick={() => {
                     setLoading(true);
-                    fetchDashboard();
+                    fetchDashboard(false);
                   }}
                   className="p-2 hover:bg-white/10 rounded-xl transition-all"
                 >

@@ -14,11 +14,19 @@ Handles all real-time communication including:
 
 import socketio
 import logging
+from collections import Counter
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import count
 import uuid
 import asyncio
+from time import perf_counter
+from typing import Callable
+from bson import ObjectId
+from pymongo.results import UpdateResult
 from services.matching_service import matching_queue
-from services.auth_service import AuthService
+from services.auth_service import AuthService, token_is_current, token_issued_at
 from services.ban_service import ban_service
 from services.premium_service import premium_service
 from services.stats_service import stats_service
@@ -41,7 +49,21 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.WARNING)  # Only warnings and errors
 
 CURRENT_SESSION_FIELD = 'currentSessionId'
-active_user_sockets: dict[str, str] = {}
+DISCONNECT_IO_TIMEOUT_SECONDS = 3.0
+
+
+@dataclass(eq=False)
+class SocketOwner:
+    sid: str
+    user_id: str
+    is_guest: bool
+    generation: int
+    issued_at: float
+    closing: bool = False
+    revoked: bool = False
+
+
+active_user_sockets: dict[str, SocketOwner] = {}
 
 
 def build_partner_payload(partner_user: dict) -> dict:
@@ -68,10 +90,14 @@ def get_actor_query(user_id: str, is_guest: bool) -> dict:
     return {'guest_id': user_id} if is_guest else {'user_id': user_id}
 
 
-async def set_current_session_id(user_id: str, is_guest: bool, session_id: str | None) -> None:
+async def set_current_session_id(
+    user_id: str, is_guest: bool, session_id: str | None, *, expected_session_id: str | None,
+) -> UpdateResult:
     collection = get_actor_collection(is_guest)
-    await collection.update_one(
-        get_actor_query(user_id, is_guest),
+    query = get_actor_query(user_id, is_guest)
+    query[CURRENT_SESSION_FIELD] = expected_session_id
+    return await collection.update_one(
+        query,
         {
             '$set': {
                 CURRENT_SESSION_FIELD: session_id,
@@ -97,13 +123,18 @@ def get_session_participants(session_data: dict | None) -> list[dict]:
     ]
 
 
-async def sync_users_current_session(participants: list[dict], session_id: str | None) -> None:
+async def sync_users_current_session(
+    participants: list[dict], session_id: str | None, *, expected_session_id: str,
+) -> None:
     valid_participants = [participant for participant in participants if participant.get('user_id')]
     if not valid_participants:
         return
 
     await asyncio.gather(*[
-        set_current_session_id(participant['user_id'], participant.get('is_guest', False), session_id)
+        set_current_session_id(
+            participant['user_id'], participant.get('is_guest', False), session_id,
+            expected_session_id=expected_session_id,
+        )
         for participant in valid_participants
     ])
 
@@ -134,15 +165,93 @@ async def get_active_game_state(session_id: str) -> dict:
     return None
 
 
-async def register_socket_handlers(sio: socketio.AsyncServer):
+async def register_socket_handlers(
+    sio: socketio.AsyncServer,
+    *,
+    observe_realtime: Callable[[str, float], None] | None = None,
+    accepting_traffic: Callable[[], bool] | None = None,
+):
     """Register all Socket.IO event handlers"""
 
+    @dataclass
+    class RoomMatchAttempt:
+        cancelled: bool = False
+
+    room_match_attempts: dict[str, RoomMatchAttempt] = {}
+    connected_sockets: dict[str, int] = {}
+    disconnect_tasks: set[asyncio.Task] = set()
+    reservation_tasks: set[asyncio.Task[bool]] = set()
+    draining_realtime_writes = False
+    admin_disconnect_tasks: dict[str, asyncio.Task] = {}
+    competing_match_starts: Counter[str] = Counter()
+
+    @contextmanager
+    def track_competing_start(session_id):
+        competing_match_starts[session_id] += 1
+        try:
+            yield
+        finally:
+            competing_match_starts[session_id] -= 1
+            if not competing_match_starts[session_id]:
+                del competing_match_starts[session_id]
+
+    def disconnect_finished(task):
+        disconnect_tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.error('Disconnect task failed unexpectedly (%s)', type(task.exception()).__name__)
+
+    async def drain_realtime_writes():
+        nonlocal draining_realtime_writes
+        draining_realtime_writes = True
+        while disconnect_tasks or reservation_tasks:
+            await asyncio.gather(*disconnect_tasks, *reservation_tasks, return_exceptions=True)
+
+    def accepting_reservations() -> bool:
+        return not draining_realtime_writes and (accepting_traffic is None or accepting_traffic())
+
+    generations = count(1)
+    pending_authentications: dict[tuple[str, bool], dict[int, float]] = {}
+
+    def is_current_owner(owner: SocketOwner | None) -> bool:
+        return (
+            owner is not None and not owner.closing and not owner.revoked and owner.sid in connected_sockets
+            and active_user_sockets.get(owner.user_id) is owner
+        )
+
+    def is_current_match(owner: SocketOwner | None, session_id: str) -> bool:
+        if not is_current_owner(owner):
+            return False
+        current = matching_queue.get_session(owner.user_id)
+        return current is not None and current['session_id'] == session_id
+
+    def is_current_room(owner: SocketOwner | None, room_code: str) -> bool:
+        return is_current_owner(owner) and room_service.get_player_room_code(owner.user_id) == room_code
+
+    def is_current_context(owner: SocketOwner | None, context: dict | None) -> bool:
+        if not context:
+            return False
+        if context['context_type'] == 'room':
+            return is_current_room(owner, context['room_code'])
+        return is_current_match(owner, context['session_id'])
+
+    @asynccontextmanager
+    async def owned_session(sid):
+        try:
+            session = await sio.get_session(sid)
+        except KeyError:
+            session = {}
+        # Snapshot the ownership generation so a later reauthentication cannot
+        # give a handler that was already suspended authority over another session.
+        owner = session.get('owner')
+        yield dict(session) if is_current_owner(owner) and owner.sid == sid else {}
+
     async def get_live_user_payload(user_id: str, fallback_username: str = 'Player'):
-        sid = active_user_sockets.get(user_id)
-        if not sid:
+        owner = active_user_sockets.get(user_id)
+        if not is_current_owner(owner):
             return None, 'Both room players must stay connected before starting.'
 
-        async with sio.session(sid) as socket_session:
+        sid = owner.sid
+        async with owned_session(sid) as socket_session:
             is_guest = socket_session.get('is_guest', False)
             username = socket_session.get('username', fallback_username)
 
@@ -154,6 +263,9 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
         premium_status = False
         if not is_guest:
             premium_status, _tier, _expires = await premium_service.check_premium_status(user_id)
+
+        if not is_current_owner(owner):
+            return None, 'Both room players must stay connected before starting.'
 
         return {
             'user_id': user_id,
@@ -177,74 +289,158 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
             resolved_players.append(resolved_player)
         return resolved_players, None
 
-    async def ensure_private_room_session(room_code: str, initiator_id: str, auto_start_game: str | None = None):
-        room_players = room_service.get_room_players(room_code)
-        if len(room_players) != 2:
-            return None, f'Need exactly {room_service.MAX_ROOM_PLAYERS} players to start the room match.'
+    async def retry_match_operation(operation, *, description):
+        for _ in range(2):
+            try:
+                await operation()
+                return True
+            except Exception as exc:
+                logger.warning('Match %s failed (%s)', description, type(exc).__name__)
+        return False
 
-        resolved_players = []
-        for room_player in room_players:
-            resolved_player, error = await get_live_user_payload(room_player['id'], room_player.get('username', 'Player'))
-            if error:
-                return None, error
-            resolved_players.append(resolved_player)
+    async def persist_match_reservation(match, *, room_is_current=None):
+        session_id = match['session_id']
+        players = (match['user1'], match['user2'])
+        owners = [active_user_sockets.get(player['user_id']) for player in players]
+        participants = get_session_participants(match)
+        record = {'_id': ObjectId(), 'session_id': session_id}
+        started = perf_counter() if observe_realtime is not None else None
+        insert_attempted = pointers_attempted = committed = False
 
-        existing_session = matching_queue.get_session(resolved_players[0]['user_id'])
-        same_participants = False
-        if existing_session:
-            same_participants = {
-                existing_session['user1']['user_id'],
-                existing_session['user2']['user_id']
-            } == {resolved_players[0]['user_id'], resolved_players[1]['user_id']}
+        def is_pending():
+            return (
+                accepting_reservations()
+                and matching_queue.can_commit_reservation(session_id)
+                and all(is_current_owner(owner) and owner.sid == player['socket_id']
+                        for owner, player in zip(owners, players))
+                and (room_is_current is None or room_is_current())
+            )
 
-        if same_participants:
-            match = {
-                'session_id': existing_session['session_id'],
-                'user1': existing_session['user1'],
-                'user2': existing_session['user2'],
-                'created_at': existing_session['created_at']
-            }
-        else:
-            match = matching_queue.create_direct_session(resolved_players[0], resolved_players[1])
+        async def clear_pointer(participant):
+            return await retry_match_operation(
+                lambda: set_current_session_id(**participant, session_id=None, expected_session_id=session_id),
+                description='reservation pointer rollback',
+            )
 
-            stats_service.start_match_session(match['user1']['user_id'])
-            stats_service.start_match_session(match['user2']['user_id'])
-
+        try:
+            if not is_pending():
+                return False
             sessions = get_sessions_collection()
+            insert_attempted = True
             await sessions.insert_one({
-                'session_id': match['session_id'],
-                'user1_id': match['user1']['user_id'],
-                'user2_id': match['user2']['user_id'],
-                'user1_username': match['user1'].get('username', ''),
-                'user2_username': match['user2'].get('username', ''),
-                'user1_is_guest': match['user1'].get('is_guest', False),
-                'user2_is_guest': match['user2'].get('is_guest', False),
-                'user1_country': match['user1'].get('country', ''),
-                'user2_country': match['user2'].get('country', ''),
+                **record,
+                'user1_id': players[0]['user_id'],
+                'user2_id': players[1]['user_id'],
+                'user1_username': players[0].get('username', ''),
+                'user2_username': players[1].get('username', ''),
+                'user1_is_guest': players[0].get('is_guest', False),
+                'user2_is_guest': players[1].get('is_guest', False),
+                'user1_country': players[0].get('country', ''),
+                'user2_country': players[1].get('country', ''),
                 'start_time': match['created_at'],
                 'end_time': None,
-                'status': 'active',
+                'status': 'pending',
                 'duration_seconds': 0,
                 'message_count': 0,
-                'end_reason': None
+                'end_reason': None,
             })
+            if not is_pending():
+                return False
 
-        await sync_users_current_session([
-            {'user_id': match['user1']['user_id'], 'is_guest': match['user1'].get('is_guest', False)},
-            {'user_id': match['user2']['user_id'], 'is_guest': match['user2'].get('is_guest', False)}
-        ], match['session_id'])
+            pointers_attempted = True
+            # Wait for both writes to settle before attempting compensation.
+            results = await asyncio.gather(*(
+                set_current_session_id(**participant, session_id=session_id, expected_session_id=None)
+                for participant in participants
+            ), return_exceptions=True)
+            if any(isinstance(result, BaseException) or result.matched_count != 1 for result in results):
+                raise RuntimeError('Match pointer claim did not succeed for both participants')
+            if not is_pending():
+                return False
 
-        for current_user, partner_user in ((match['user1'], match['user2']), (match['user2'], match['user1'])):
-            payload = {
-                'room_code': room_code,
-                'session_id': match['session_id'],
-                'partner': build_partner_payload(partner_user),
-                'auto_start_game': auto_start_game,
-                'initiator_id': initiator_id
-            }
-            await sio.emit('private_room_match_started', payload, room=current_user['socket_id'])
+            result = await sessions.update_one({**record, 'status': 'pending'}, {'$set': {'status': 'active'}})
+            if result.matched_count != 1:
+                raise RuntimeError('Pending match document could not be activated')
+            if not is_pending() or not matching_queue.commit_reservation(session_id):
+                return False
 
-        return match, None
+            committed = True
+            for player in players:
+                stats_service.start_match_session(player['user_id'])
+            if started is not None:
+                observe_realtime('match_persistence', (perf_counter() - started) * 1000)
+            return True
+        except Exception as exc:
+            logger.warning('Match reservation persistence failed (%s)', type(exc).__name__)
+            return committed
+        finally:
+            if not committed:
+                rollback = []
+                if insert_attempted:
+                    rollback.append(retry_match_operation(
+                        lambda: sessions.delete_one(record), description='reservation document rollback'
+                    ))
+                if pointers_attempted:
+                    rollback.extend(clear_pointer(participant) for participant in participants)
+                clean = False
+                try:
+                    clean = all(await asyncio.gather(*rollback))
+                finally:
+                    matching_queue.rollback_reservation(session_id, {
+                        owner.user_id for owner in owners if is_current_owner(owner)
+                    } if clean and accepting_reservations() else set())
+
+    async def commit_match(match, owner, *, room_is_current=None):
+        if not accepting_reservations():
+            matching_queue.rollback_reservation(match['session_id'], set())
+            return False
+
+        # The Socket.IO request may be cancelled while a database write is in
+        # flight. Let the bounded driver operation settle before compensating.
+        task = asyncio.create_task(persist_match_reservation(match, room_is_current=room_is_current))
+        reservation_tasks.add(task)
+        task.add_done_callback(reservation_tasks.discard)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            matching_queue.cancel_reservation(owner.user_id, owner.sid, session_id=match['session_id'])
+            await asyncio.shield(task)
+            raise
+
+    async def announce_match(match, *, recipient=None, room_code=None, initiator_id=None):
+        session_id = match['session_id']
+        started = perf_counter() if observe_realtime is not None else None
+        for user, partner in ((match['user1'], match['user2']), (match['user2'], match['user1'])):
+            if recipient is not None and recipient != user['user_id']:
+                continue
+            payload = {'session_id': session_id, 'partner': build_partner_payload(partner)}
+            event = 'match_found'
+            if room_code is not None:
+                event = 'private_room_match_started'
+                payload.update(room_code=room_code, initiator_id=initiator_id, auto_start_game=None)
+
+            async def emit_if_current():
+                owner = active_user_sockets.get(user['user_id'])
+                if is_current_match(owner, session_id):
+                    await sio.emit(event, payload, room=owner.sid)
+
+            await retry_match_operation(emit_if_current, description='committed notification')
+        if started is not None and recipient is None:
+            observe_realtime('match_emit', (perf_counter() - started) * 1000)
+
+    async def notify_unmatched_players(match):
+        for participant in get_session_participants(match):
+            user_id = participant['user_id']
+
+            async def emit_if_unmatched():
+                owner = active_user_sockets.get(user_id)
+                if (
+                    is_current_owner(owner) and not matching_queue.get_reservation_id(user_id)
+                    and not matching_queue.is_user_in_queue(user_id) and not matching_queue.is_user_in_session(user_id)
+                ):
+                    await sio.emit('queue_left', {'message': 'Left queue', 'was_in_queue': True}, room=owner.sid)
+
+            await retry_match_operation(emit_if_unmatched, description='reservation release notification')
 
     async def restore_room_waiting_state_for_user(user_id: str):
         room = room_service.get_player_room(user_id)
@@ -338,160 +534,439 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     
     @sio.event
     async def connect(sid, environ):
-        """Handle client connection"""
-        logger.info(f"Client connected: {sid}")
+        connected_sockets[sid] = 0
+        logger.info(f'Client connected: {sid}')
         await sio.emit('connected', {'sid': sid}, room=sid)
-    
+
+    async def run_disconnect_io(operation, *, description, result=None, attempts=1):
+        for _ in range(attempts):
+            try:
+                async with asyncio.timeout(DISCONNECT_IO_TIMEOUT_SECONDS):
+                    await operation()
+                return
+            except Exception as exc:
+                failure_type = type(exc).__name__
+
+        if result is None:
+            logger.error('Disconnect %s failed (%s)', description, failure_type)
+        else:
+            ended_side = 'user1' if result['ended_by'] == result['session']['user1_id'] else 'user2'
+            logger.error(
+                'Disconnect %s failed (%s) session_id=%s ended_side=%s ended_at=%s duration_seconds=%s message_count=%s',
+                description, failure_type, result['session_id'], ended_side, result['session']['ended_at'],
+                result['duration_seconds'], result['message_count'],
+            )
+
+    def close_session_games(session_id):
+        for service in (uno_service, feud_service, draw_game_service):
+            try:
+                service.end_game(session_id)
+            except Exception as exc:
+                logger.warning('Session game cleanup failed (%s)', type(exc).__name__)
+
+    async def disconnect_owner(owner: SocketOwner):
+        user_id, sid = owner.user_id, owner.sid
+        if owner.closing or active_user_sockets.get(user_id) is not owner:
+            return
+        owner.closing = True
+        del active_user_sockets[user_id]
+        started = perf_counter() if observe_realtime is not None else None
+        ended_at = datetime.now(timezone.utc)
+
+        # Claim local teardown and detach time trackers before any I/O. A
+        # replacement socket can create fresh state while this write is pending.
+        matching_queue.cancel_reservation(user_id, sid)
+        session_data = matching_queue.get_session(user_id)
+        if matching_queue.get_socket_id(user_id) == sid:
+            matching_queue.remove_from_queue(user_id)
+
+        result = None
+        partner_owner = None
+        if session_data is not None:
+            partner_id = matching_queue.get_partner_id(user_id)
+            partner_owner = active_user_sockets.get(partner_id)
+            if partner_owner and partner_owner.sid != matching_queue.get_partner_socket(user_id):
+                partner_owner = None
+            result = matching_queue.end_session(
+                user_id, reason='disconnected', expected_session_id=session_data['session_id'], expected_socket_id=sid
+            )
+
+        participants = get_session_participants(session_data) if result else []
+        platform_seconds = stats_service.detach_platform_session(user_id, ended_at)
+        departing_match_seconds = stats_service.detach_match_session(user_id, ended_at) if result else None
+        stats = [(user_id, owner.is_guest, platform_seconds, departing_match_seconds)]
+        if result:
+            for participant in participants:
+                if participant['user_id'] != user_id:
+                    stats.append((
+                        participant['user_id'], participant['is_guest'], 0,
+                        stats_service.detach_match_session(participant['user_id'], ended_at),
+                    ))
+            close_session_games(result['session_id'])
+
+        room = room_service.get_player_room(user_id)
+        room_game_ended = room is not None and room['status'] == 'in_game'
+        if room:
+            attempt = room_match_attempts.get(room['room_id'])
+            if attempt:
+                attempt.cancelled = True
+            close_session_games(room['room_id'])
+            if room['status'] in ('in_game', 'matching'):
+                room_service.end_room_game(room['code'])
+            room_service.leave_room(user_id)
+
+        if started is not None:
+            stage = 'disconnect_cleanup_match' if result else 'disconnect_cleanup_idle'
+            observe_realtime(stage, (perf_counter() - started) * 1000)
+
+        async def notify_match_partner():
+            for event, payload in (
+                ('session_ended', {'reason': 'partner_disconnected', 'success': True, 'can_rejoin': True}),
+                ('partner_disconnected', {'reason': 'partner_disconnected'}),
+            ):
+                if not is_current_owner(partner_owner) or matching_queue.is_user_in_session(partner_owner.user_id):
+                    return
+                await run_disconnect_io(
+                    lambda: sio.emit(event, payload, room=partner_owner.sid),
+                    description=event, result=result,
+                )
+            if started is not None:
+                observe_realtime('disconnect_partner_notification', (perf_counter() - started) * 1000)
+
+        async def notify_room_players():
+            room_code = room['code']
+            events = ('player_left', 'room_updated')
+            if room_game_ended:
+                events += ('room_game_ended',)
+            for player in room['players']:
+                recipient = active_user_sockets.get(player['id'])
+                for event in events:
+                    if (
+                        not is_current_room(recipient, room_code) or room_service.get_room(room_code) is not room
+                        or room_service.get_player_room_code(user_id) == room_code
+                    ):
+                        break
+                    if event == 'room_game_ended' and room['status'] != 'waiting':
+                        continue
+                    state = room_service.get_room_state(room)
+                    payload = {'player_id': user_id, 'room': state} if event == 'player_left' else state
+                    await run_disconnect_io(
+                        lambda: sio.emit(event, payload, room=recipient.sid), description=event
+                    )
+
+        async def finalize_session():
+            outcome = await get_sessions_collection().update_one(
+                {'session_id': result['session_id'], 'end_reason': {'$ne': 'admin_disconnect'}},
+                {'$set': {
+                    'status': 'ended',
+                    'end_time': result['session']['ended_at'],
+                    'ended_by': user_id,
+                    'end_reason': 'disconnected',
+                    'duration_seconds': result['duration_seconds'],
+                    'message_count': result['message_count'],
+                }},
+            )
+            if outcome.matched_count != 1:
+                if await get_sessions_collection().find_one({
+                    'session_id': result['session_id'], 'end_reason': 'admin_disconnect',
+                }, {'_id': 1}):
+                    return
+                raise RuntimeError('Disconnect session document unavailable')
+
+        async def finish_disconnect():
+            try:
+                if result:
+                    await notify_match_partner()
+                if room:
+                    await notify_room_players()
+            finally:
+                persistence_started = perf_counter() if observe_realtime is not None else None
+                # Statistics increments cannot be safely replayed after a lost
+                # acknowledgement. History and pointer writes are idempotent.
+                operations = [
+                    run_disconnect_io(
+                        lambda snapshot=snapshot: stats_service.persist_disconnect_stats(*snapshot),
+                        description='statistics update', result=result,
+                    ) for snapshot in stats
+                ]
+                if result:
+                    operations.append(run_disconnect_io(
+                        finalize_session, description='session finalization', result=result, attempts=2
+                    ))
+                    operations.extend(run_disconnect_io(
+                        lambda participant=participant: set_current_session_id(
+                            **participant, session_id=None, expected_session_id=result['session_id']
+                        ),
+                        description='session pointer cleanup', result=result, attempts=2,
+                    ) for participant in participants)
+                await asyncio.gather(*operations)
+                if persistence_started is not None:
+                    stage = 'disconnect_persistence_match' if result else 'disconnect_persistence_idle'
+                    observe_realtime(stage, (perf_counter() - persistence_started) * 1000)
+
+        task = asyncio.create_task(finish_disconnect())
+        disconnect_tasks.add(task)
+        task.add_done_callback(disconnect_finished)
+        await asyncio.shield(task)
+
+    async def complete_admin_disconnect(session_id: str, admin_id: str, audit) -> bool:
+        # A reservation may already have activated its MongoDB row while its
+        # local commit is still pending. It is not an established match yet.
+        if matching_queue.has_reservation(session_id):
+            return False
+        ended_at = datetime.now(timezone.utc)
+        ended_stamp = ended_at.isoformat()
+        sessions = get_sessions_collection()
+        record = await sessions.find_one_and_update(
+            {'session_id': session_id, 'status': {'$in': ['active', 'searching']}},
+            {'$set': {
+                'status': 'ended', 'end_time': ended_stamp, 'ended_at': ended_stamp,
+                'end_reason': 'admin_disconnect', 'ended_by': admin_id,
+            }},
+        )
+        if record is None:
+            record = await sessions.find_one({'session_id': session_id, 'status': 'ended'})
+            if record is None:
+                return False
+            if record.get('end_reason') != 'admin_disconnect':
+                return True
+            # Retry a committed termination whose acknowledgement or audit failed.
+            ended_stamp = record.get('end_time') or record.get('ended_at')
+            admin_id = record.get('ended_by') or admin_id
+
+        user_id = record.get('user1_id')
+        match = matching_queue.get_session(user_id) if user_id else None
+        local_result = None
+        owners = []
+        stats = []
+        if match and match['session_id'] == session_id:
+            participants = get_session_participants(match)
+            local_result = matching_queue.end_session(
+                user_id, reason='admin_disconnect', expected_session_id=session_id,
+            )
+            if local_result:
+                for participant in participants:
+                    actor_id = participant['user_id']
+                    owners.append(active_user_sockets.get(actor_id))
+                    stats.append((actor_id, participant['is_guest'], 0,
+                                  stats_service.detach_match_session(actor_id, ended_at)))
+                close_session_games(session_id)
+        else:
+            participants = [
+                {'user_id': record.get(f'user{side}_id'), 'is_guest': record.get(f'user{side}_is_guest', False)}
+                for side in (1, 2)
+            ]
+
+        try:
+            for owner in owners:
+                if is_current_owner(owner) and not matching_queue.is_user_in_session(owner.user_id):
+                    await run_disconnect_io(
+                        lambda: sio.emit('session_ended', {
+                            'reason': 'admin_disconnect', 'success': True, 'can_rejoin': True,
+                        }, room=owner.sid),
+                        description='admin session notification',
+                    )
+        finally:
+            operations = [
+                run_disconnect_io(
+                    lambda participant=participant: set_current_session_id(
+                        **participant, session_id=None, expected_session_id=session_id,
+                    ),
+                    description='admin session pointer cleanup', attempts=2,
+                ) for participant in participants if participant['user_id']
+            ]
+            operations.extend(
+                run_disconnect_io(
+                    lambda snapshot=snapshot: stats_service.persist_disconnect_stats(*snapshot),
+                    description='admin match statistics',
+                ) for snapshot in stats
+            )
+            if local_result:
+                operations.append(run_disconnect_io(
+                    lambda: sessions.update_one(
+                        {'session_id': session_id, 'end_reason': 'admin_disconnect', 'end_time': ended_stamp},
+                        {'$set': {
+                            'duration_seconds': local_result['duration_seconds'],
+                            'message_count': local_result['message_count'],
+                        }},
+                    ),
+                    description='admin session totals', attempts=2,
+                ))
+            await asyncio.gather(*operations)
+            await audit(admin_id)
+        return True
+
+    async def force_end_match(session_id: str, admin_id: str, audit) -> bool:
+        task = admin_disconnect_tasks.get(session_id)
+        if task is None:
+            task = asyncio.create_task(complete_admin_disconnect(session_id, admin_id, audit))
+            admin_disconnect_tasks[session_id] = task
+            disconnect_tasks.add(task)
+
+            def finished(done):
+                admin_disconnect_tasks.pop(session_id, None)
+                disconnect_finished(done)
+
+            task.add_done_callback(finished)
+        return await asyncio.shield(task)
+
     @sio.event
     async def disconnect(sid):
-        """Handle client disconnection - clean up queue and sessions"""
-        logger.info(f"Client disconnected: {sid}")
-        
-        # Get user_id from session
-        async with sio.session(sid) as session:
-            user_id = session.get('user_id')
-            is_guest = session.get('is_guest', False)
-            if not user_id:
-                return
+        if connected_sockets.pop(sid, None) is None:
+            return
+        logger.info(f'Client disconnected: {sid}')
+        try:
+            session = await sio.get_session(sid)
+        except KeyError:
+            return
+        owner = session.get('owner')
+        if owner is not None:
+            await disconnect_owner(owner)
 
-        if active_user_sockets.get(user_id) == sid:
-            del active_user_sockets[user_id]
-        
-        # End platform time tracking and persist time
-        await stats_service.end_platform_session(user_id, is_guest)
-        
-        # Remove from queue if waiting
-        matching_queue.remove_from_queue(user_id)
-        
-        # Check if in active session
-        if matching_queue.is_user_in_session(user_id):
-            session_data = matching_queue.get_session(user_id)
-            # Get partner socket before ending session
-            partner_socket = matching_queue.get_partner_socket(user_id)
-            partner_id = matching_queue.get_partner_id(user_id)
-            
-            # End session with disconnect reason
-            result = matching_queue.end_session(user_id, reason='disconnected')
-            
-            if result:
-                await sync_users_current_session(get_session_participants(session_data), None)
-                # End match session and update stats
-                await stats_service.end_match_session(user_id, is_guest)
-                
-                # Notify partner with BOTH events for proper cleanup
-                if partner_socket:
-                    # session_ended triggers WebRTC cleanup
-                    await sio.emit('session_ended', {
-                        'reason': 'partner_disconnected',
-                        'success': True,
-                        'can_rejoin': True
-                    }, room=partner_socket)
-                    # partner_disconnected for UI messaging
-                    await sio.emit('partner_disconnected', {
-                        'reason': 'partner_disconnected'
-                    }, room=partner_socket)
-                
-                # Store session end in DB
-                sessions = get_sessions_collection()
-                await sessions.update_one(
-                    {'session_id': result['session_id']},
-                    {'$set': {
-                        'status': 'ended',
-                        'end_time': datetime.now(timezone.utc).isoformat(),
-                        'ended_by': user_id,
-                        'end_reason': 'disconnected',
-                        'duration_seconds': result['duration_seconds'],
-                        'message_count': result['message_count']
-                    }}
-                )
-                
-                logger.info(f"[DISCONNECT] Session {result['session_id']} ended, partner {partner_id} notified")
-    
+    async def revoke_socket_tokens(user_id: str, is_guest: bool, cutoff: float):
+        # A pending authentication may have read the account before the write.
+        pending = pending_authentications.get((user_id, is_guest), {})
+        for attempt, previous_cutoff in pending.items():
+            pending[attempt] = max(previous_cutoff, cutoff)
+
+        owner = active_user_sockets.get(user_id)
+        if owner is None or owner.is_guest != is_guest or owner.revoked or token_is_current(owner.issued_at, cutoff):
+            return
+
+        # Invalidate authority before the first await. Block reauthentication
+        # on this SID while the normal generation-scoped disconnect runs.
+        owner.revoked = True
+        try:
+            await sio.disconnect(owner.sid)
+        except Exception as exc:
+            logger.warning('Revoked socket transport disconnect failed (%s)', type(exc).__name__)
+        finally:
+            await disconnect_owner(owner)
+
     # ============================================
     # AUTHENTICATION
     # ============================================
     
     @sio.event
     async def authenticate(sid, data):
-        """Authenticate user with JWT token and check ban status"""
+        """Verify the token before claiming the controlling socket for the actor."""
+        if sid not in connected_sockets:
+            return
+        attempt = next(generations)
+        connected_sockets[sid] = attempt
+        pending = None
         try:
-            token = data.get('token')
+            token = data.get('token') if isinstance(data, dict) else None
             if not token:
                 await sio.emit('error', {'message': 'No token provided'}, room=sid)
                 return
-            
-            payload = AuthService.decode_token(token)
+
+            payload = AuthService.decode_token(token) if isinstance(token, str) else None
             if not payload:
                 await sio.emit('error', {'message': 'Invalid token'}, room=sid)
                 return
-            
+
             user_id = payload['user_id']
             is_guest = payload.get('is_guest', False)
-            
-            # CHECK BAN STATUS - This is critical enforcement
+            issued_at = token_issued_at(payload)
+            account_key = (user_id, is_guest)
+            pending = pending_authentications.setdefault(account_key, {})
+            pending[attempt] = 0
             is_banned, ban_reason, ban_expires = await ban_service.check_ban_status(user_id, is_guest)
             if is_banned:
                 await sio.emit('user_banned', {
                     'reason': ban_reason or 'Your account has been banned',
                     'expires_at': ban_expires
                 }, room=sid)
-                logger.warning(f"Banned user {user_id} attempted to authenticate")
+                logger.warning(f'Banned user {user_id} attempted to authenticate')
                 return
-            
-            # Store user_id in socket session
-            async with sio.session(sid) as session:
-                session['user_id'] = user_id
-                session['is_guest'] = is_guest
 
-            active_user_sockets[user_id] = sid
-            
-            # Get user data
-            if is_guest:
-                guests = get_guests_collection()
-                user_data = await guests.find_one({'guest_id': user_id}, {'_id': 0})
-            else:
-                users = get_users_collection()
-                user_data = await users.find_one({'user_id': user_id}, {'_id': 0})
-                
-                # Also check and enforce premium expiry
-                if user_data:
-                    is_premium, tier, expires = await premium_service.check_premium_status(user_id)
-                    user_data['premium_status'] = is_premium
-                    user_data['premium_tier'] = tier
+            collection = get_actor_collection(is_guest)
+            user_data = await collection.find_one(get_actor_query(user_id, is_guest), {'_id': 0})
+            if not user_data or not token_is_current(issued_at, user_data.get('token_valid_after')):
+                await sio.emit('error', {'message': 'Invalid token'}, room=sid)
+                return
+            if not is_guest:
+                is_premium, tier, _ = await premium_service.check_premium_status(user_id)
+                user_data['premium_status'] = is_premium
+                user_data['premium_tier'] = tier
 
-            if user_data:
-                in_memory_session = matching_queue.get_session(user_id)
-                persisted_session_id = user_data.get(CURRENT_SESSION_FIELD)
-                if in_memory_session:
-                    active_session_id = in_memory_session['session_id']
-                    if persisted_session_id != active_session_id:
-                        await set_current_session_id(user_id, is_guest, active_session_id)
-                        user_data[CURRENT_SESSION_FIELD] = active_session_id
-                elif persisted_session_id is not None:
-                    await set_current_session_id(user_id, is_guest, None)
-                    user_data[CURRENT_SESSION_FIELD] = None
-            
-            # Store premium and username in session for later use
+            if connected_sockets.get(sid) != attempt:
+                return
+            previous = (await sio.get_session(sid)).get('owner')
+            if connected_sockets.get(sid) != attempt or (previous is not None and previous.revoked):
+                return
+            if not token_is_current(issued_at, pending[attempt]):
+                await sio.emit('error', {'message': 'Invalid token'}, room=sid)
+                return
+            if previous is not None and previous.user_id != user_id:
+                previous_room = room_service.get_player_room_code(previous.user_id)
+                await disconnect_owner(previous)
+                if previous_room:
+                    await sio.leave_room(sid, f'room_{previous_room}')
+
             async with sio.session(sid) as session:
-                session['username'] = user_data.get('username', 'Player') if user_data else 'Player'
-                session['is_premium'] = user_data.get('premium_status', False) if user_data else False
-            
-            # Start platform time tracking
-            stats_service.start_platform_session(user_id)
-            
+                if connected_sockets.get(sid) != attempt or (previous is not None and previous.revoked):
+                    return
+                if not token_is_current(issued_at, pending[attempt]):
+                    await sio.emit('error', {'message': 'Invalid token'}, room=sid)
+                    return
+                current = active_user_sockets.get(user_id)
+                if current is not None and current.generation > attempt:
+                    return
+                if previous is not None and previous.user_id == user_id and current is not previous:
+                    # A superseded tab may refresh its token, but cannot reclaim
+                    # ownership on the same transport.
+                    return
+
+                owner = current if current is previous and is_current_owner(current) else SocketOwner(
+                    sid, user_id, is_guest, attempt, issued_at
+                )
+                owner.issued_at = issued_at
+                session.update(
+                    owner=owner, user_id=user_id, is_guest=is_guest,
+                    username=user_data.get('username', 'Player') if user_data else 'Player',
+                    is_premium=user_data.get('premium_status', False) if user_data else False,
+                )
+                active_user_sockets[user_id] = owner
+                matching_queue.update_socket_id(user_id, sid)
+                stats_service.start_platform_session(user_id)
+
+            room_code = room_service.get_player_room_code(user_id)
+            if room_code and is_current_owner(owner):
+                if current is not None and current.sid != sid:
+                    await sio.leave_room(current.sid, f'room_{room_code}')
+                if is_current_owner(owner):
+                    await sio.enter_room(sid, f'room_{room_code}')
+
+            if not is_current_owner(owner):
+                return
+            persisted_session_id = user_data.get(CURRENT_SESSION_FIELD) if user_data else None
+            if (
+                persisted_session_id is not None and not matching_queue.get_reservation_id(user_id)
+                and not matching_queue.is_user_in_session(user_id)
+            ):
+                await set_current_session_id(user_id, is_guest, None, expected_session_id=persisted_session_id)
+
+            if not is_current_owner(owner) or connected_sockets.get(sid) != attempt:
+                return
             await sio.emit('authenticated', {
                 'user_id': user_id,
                 'username': user_data.get('username') if user_data else 'User',
                 'is_guest': is_guest,
                 'premium_status': user_data.get('premium_status', False) if user_data else False
             }, room=sid)
-            
-            logger.info(f"User {user_id} authenticated on socket {sid}")
-            
-        except Exception as e:
-            logger.error(f"Authentication error: {e}")
+            logger.info(f'User {user_id} authenticated on socket {sid}')
+
+        except Exception as exc:
+            logger.error('Socket authentication failed (%s)', type(exc).__name__)
             await sio.emit('error', {'message': 'Authentication failed'}, room=sid)
-    
+        finally:
+            if pending is not None:
+                del pending[attempt]
+                if not pending:
+                    del pending_authentications[account_key]
+
     # ============================================
     # TIME TRACKING (Heartbeat)
     # ============================================
@@ -503,7 +978,7 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
         Should be called every 30 seconds by the frontend.
         """
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 is_guest = session.get('is_guest', False)
                 
@@ -517,6 +992,8 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
             stats = await stats_service.get_user_stats(user_id, is_guest)
             
             # Send back current stats
+            if not is_current_owner(session.get('owner')):
+                return
             await sio.emit('heartbeat_ack', {
                 'success': True,
                 'seconds_added': seconds_added,
@@ -534,7 +1011,7 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def join_queue(sid, data):
         """Add user to matching queue with ban, premium, and filter enforcement"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 is_guest = session.get('is_guest', False)
                 
@@ -544,6 +1021,8 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
             
             # ENFORCE BAN - Double check ban status before allowing queue join
             is_banned, ban_reason, ban_expires = await ban_service.check_ban_status(user_id, is_guest)
+            if not is_current_owner(session.get('owner')):
+                return
             if is_banned:
                 await sio.emit('user_banned', {
                     'reason': ban_reason or 'Your account has been banned',
@@ -552,40 +1031,13 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
                 logger.warning(f"Banned user {user_id} attempted to join queue")
                 return
             
-            # Force cleanup stale sessions before matching again.
-            # This prevents "already in active session" and ensures both users exit.
-            if matching_queue.is_user_in_session(user_id):
-                logger.warning(f"[JOIN_QUEUE] User {user_id} in stale session, forcing cleanup")
-                stale_session = matching_queue.get_session(user_id)
-                stale_partner_socket = matching_queue.get_partner_socket(user_id)
-                stale_partner_id = matching_queue.get_partner_id(user_id)
-                cleanup_result = matching_queue.force_cleanup_user(user_id)
-                await sync_users_current_session(get_session_participants(stale_session), None)
-                logger.info(f"[JOIN_QUEUE] Stale session cleanup: {cleanup_result}")
+            existing = matching_queue.get_session(user_id)
+            if existing:
+                await announce_match(existing, recipient=user_id)
+                return
+            if matching_queue.get_reservation_id(user_id):
+                return
 
-                # Notify current user their old session was cleaned
-                await sio.emit('session_ended', {
-                    'reason': 'stale_cleanup',
-                    'success': True,
-                    'can_rejoin': True
-                }, room=sid)
-                await sio.emit('match_ended', {
-                    'reason': 'stale_cleanup',
-                    'success': True
-                }, room=sid)
-
-                # Notify partner too so they never remain stuck in a ghost call
-                if stale_partner_socket and stale_partner_id:
-                    await sio.emit('session_ended', {
-                        'reason': 'partner_stale_cleanup',
-                        'success': True,
-                        'can_rejoin': True
-                    }, room=stale_partner_socket)
-                    await sio.emit('match_ended', {
-                        'reason': 'partner_stale_cleanup',
-                        'success': True
-                    }, room=stale_partner_socket)
-            
             # Get user data
             if is_guest:
                 guests = get_guests_collection()
@@ -600,13 +1052,19 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
                     user_data['premium_status'] = is_premium
                     user_data['premium_tier'] = tier
             
+            if not is_current_owner(session.get('owner')):
+                return
             if not user_data:
                 await sio.emit('error', {'message': 'User not found'}, room=sid)
                 return
 
-            if user_data.get(CURRENT_SESSION_FIELD) is not None and not matching_queue.is_user_in_session(user_id):
+            if (
+                user_data.get(CURRENT_SESSION_FIELD) is not None
+                and not matching_queue.is_user_in_session(user_id)
+                and not matching_queue.get_reservation_id(user_id)
+            ):
                 logger.warning(f"[JOIN_QUEUE] Clearing persisted stale session for {user_id}: {user_data.get(CURRENT_SESSION_FIELD)}")
-                await set_current_session_id(user_id, is_guest, None)
+                await set_current_session_id(user_id, is_guest, None, expected_session_id=user_data[CURRENT_SESSION_FIELD])
                 user_data[CURRENT_SESSION_FIELD] = None
             
             # Prepare user data for queue
@@ -614,26 +1072,32 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
             user_data['is_guest'] = is_guest
             user_data['premium_status'] = user_data.get('premium_status', False)
             
-            # Update session with latest premium status
-            async with sio.session(sid) as session:
-                session['username'] = user_data.get('username', 'Player')
-                session['is_premium'] = user_data.get('premium_status', False)
+            # Update socket metadata only for the owner that began this join.
+            async with sio.session(sid) as stored_session:
+                if not is_current_owner(session.get('owner')):
+                    return
+                stored_session['username'] = user_data.get('username', 'Player')
+                stored_session['is_premium'] = user_data.get('premium_status', False)
             
             # Get filters from request
             requested_gender = data.get('gender_filter', 'any')
             requested_country = data.get('country_filter', 'ANY')
             
             # ========== PREMIUM FILTER ENFORCEMENT ==========
-            # Backend enforces premium filters - this cannot be bypassed
+            # Display premium and filter entitlement can come from different sources.
+            # Share the authoritative filter decision only within this join.
+            filter_entitlement = None
+            if not is_guest:
+                filter_entitlement, _ = await premium_guard.check_premium_status(user_id)
             
             # Validate gender filter
             gender_allowed, gender_msg, gender_filter = await premium_guard.validate_gender_filter(
-                user_id, requested_gender, is_guest
+                user_id, requested_gender, is_guest, filter_entitlement=filter_entitlement
             )
             
             # Validate country filter
             country_allowed, country_msg, country_filter = await premium_guard.validate_country_filter(
-                user_id, requested_country, is_guest
+                user_id, requested_country, is_guest, filter_entitlement=filter_entitlement
             )
             
             # Notify user if filters were downgraded
@@ -659,59 +1123,30 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
             
             # ========== END PREMIUM ENFORCEMENT ==========
             
-            # Try to match with enforced filters
-            match = matching_queue.add_to_queue(user_id, user_data, effective_gender, effective_country)
-            
+            if not is_current_owner(session.get('owner')):
+                return
+            existing = matching_queue.get_session(user_id)
+            if existing:
+                await announce_match(existing, recipient=user_id)
+                return
+            if matching_queue.get_reservation_id(user_id):
+                return
+            match = matching_queue.add_to_queue(
+                user_id, user_data, effective_gender, effective_country, observe=observe_realtime
+            )
+
             if match:
-                # Match found immediately!
-                session_id = match['session_id']
-                
-                # Start match session tracking for both users
-                user1_id = match['user1']['user_id']
-                user2_id = match['user2']['user_id']
-                stats_service.start_match_session(user1_id)
-                stats_service.start_match_session(user2_id)
-                
-                # Store session in DB
-                sessions = get_sessions_collection()
-                await sessions.insert_one({
-                    'session_id': session_id,
-                    'user1_id': user1_id,
-                    'user2_id': user2_id,
-                    'user1_username': match['user1'].get('username', ''),
-                    'user2_username': match['user2'].get('username', ''),
-                    'user1_is_guest': match['user1'].get('is_guest', False),
-                    'user2_is_guest': match['user2'].get('is_guest', False),
-                    'user1_country': match['user1'].get('country', ''),
-                    'user2_country': match['user2'].get('country', ''),
-                    'start_time': match['created_at'],
-                    'end_time': None,
-                    'status': 'active',
-                    'duration_seconds': 0,
-                    'message_count': 0,
-                    'end_reason': None
-                })
-
-                await sync_users_current_session([
-                    {'user_id': user1_id, 'is_guest': match['user1'].get('is_guest', False)},
-                    {'user_id': user2_id, 'is_guest': match['user2'].get('is_guest', False)}
-                ], session_id)
-                
-                # Notify both users
-                user1_socket = match['user1']['socket_id']
-                user2_socket = match['user2']['socket_id']
-                
-                await sio.emit('match_found', {
-                    'session_id': session_id,
-                    'partner': build_partner_payload(match['user2'])
-                }, room=user1_socket)
-
-                await sio.emit('match_found', {
-                    'session_id': session_id,
-                    'partner': build_partner_payload(match['user1'])
-                }, room=user2_socket)
-                
-                logger.info(f"Match created: {user1_id} <-> {user2_id}")
+                try:
+                    committed = await commit_match(match, session['owner'])
+                except asyncio.CancelledError:
+                    await notify_unmatched_players(match)
+                    raise
+                if committed:
+                    await announce_match(match)
+                else:
+                    await notify_unmatched_players(match)
+                    if is_current_owner(session.get('owner')):
+                        await sio.emit('error', {'message': 'Failed to join queue'}, room=sid)
             else:
                 # Added to queue, waiting
                 position = matching_queue.get_queue_position(user_id)
@@ -734,15 +1169,21 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     @sio.event
     async def leave_queue(sid):
         """Remove user from queue"""
+        started = perf_counter() if observe_realtime is not None else None
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if user_id:
-                    removed = matching_queue.remove_from_queue(user_id)
+                    removed = matching_queue.cancel_reservation(user_id, sid)
+                    if not removed:
+                        removed = matching_queue.remove_from_queue(user_id, observe=observe_realtime)
                     await sio.emit('queue_left', {
                         'message': 'Left queue',
                         'was_in_queue': removed
                     }, room=sid)
+                    if started is not None:
+                        stage = "queue_cancel" if removed else "queue_cancel_already_left"
+                        observe_realtime(stage, (perf_counter() - started) * 1000)
         except Exception as e:
             logger.error(f"Error leaving queue: {e}")
     
@@ -756,8 +1197,12 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
         2. Clear BOTH user sessions
         3. Emit session_ended to BOTH users
         """
+        started = perf_counter() if observe_realtime is not None else None
+        owner = None
+        original_session_id = None
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
+                owner = session.get('owner')
                 user_id = session.get('user_id')
                 is_guest = session.get('is_guest', False)
                 if not user_id:
@@ -765,8 +1210,10 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
                     await sio.emit('skip_failed', {'message': 'Not authenticated'}, room=sid)
                     return
             
+            matching_queue.cancel_reservation(user_id, sid)
             logger.info(f"[SKIP] Skip match requested by user {user_id}")
             session_data = matching_queue.get_session(user_id)
+            original_session_id = session_data['session_id'] if session_data else None
             
             # Get partner info BEFORE ending session
             partner_socket = matching_queue.get_partner_socket(user_id)
@@ -782,10 +1229,15 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
                         partner_is_guest = partner_session['user2'].get('is_guest', False)
             
             # End the session (this cleans up BOTH users in matching_queue)
-            result = matching_queue.end_session(user_id, reason='skipped')
+            result = matching_queue.end_session(
+                user_id, reason='skipped', expected_session_id=original_session_id, expected_socket_id=sid,
+            ) if session_data else None
             
             if result:
-                await sync_users_current_session(get_session_participants(session_data), None)
+                close_session_games(result['session_id'])
+                await sync_users_current_session(
+                    get_session_participants(session_data), None, expected_session_id=result['session_id']
+                )
                 await restore_room_waiting_state_for_user(user_id)
                 if partner_id:
                     await restore_room_waiting_state_for_user(partner_id)
@@ -816,10 +1268,13 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
                     }, room=partner_socket)
                     await sio.emit('match_ended', {'reason': 'partner_skipped'}, room=partner_socket)
                 
+                    if started is not None:
+                        observe_realtime("skip_partner_notification", (perf_counter() - started) * 1000)
+
                 # Update session in DB (async, don't block)
                 sessions = get_sessions_collection()
                 await sessions.update_one(
-                    {'session_id': result['session_id']},
+                    {'session_id': result['session_id'], 'end_reason': {'$ne': 'admin_disconnect'}},
                     {'$set': {
                         'status': 'ended',
                         'end_time': datetime.now(timezone.utc).isoformat(),
@@ -830,13 +1285,11 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
                     }}
                 )
                 
+                if started is not None:
+                    observe_realtime("skip_cleanup", (perf_counter() - started) * 1000)
                 logger.info(f"[SKIP] Session ended for BOTH users: {user_id} and {partner_id}")
             else:
-                # No active session - force cleanup user state anyway
-                logger.warning(f"[SKIP] No active session for {user_id}, forcing cleanup")
-                cleanup_result = matching_queue.force_cleanup_user(user_id)
-                await set_current_session_id(user_id, is_guest, None)
-                logger.info(f"[SKIP] Force cleanup result: {cleanup_result}")
+                matching_queue.remove_from_queue(user_id)
                 
                 await sio.emit('session_ended', {
                     'reason': 'no_session',
@@ -844,14 +1297,19 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
                     'can_rejoin': True
                 }, room=sid)
                 await sio.emit('match_ended', {'reason': 'no_session', 'success': True}, room=sid)
+                if started is not None:
+                    observe_realtime("skip_no_session", (perf_counter() - started) * 1000)
         
         except Exception as e:
             logger.error(f"[SKIP] Error skipping match: {e}")
-            # Even on error, try to cleanup
-            try:
-                matching_queue.force_cleanup_user(user_id)
-            except Exception:
-                pass
+            if not is_current_owner(owner):
+                return
+            current = matching_queue.get_session(owner.user_id)
+            if (
+                (current and current['session_id'] != original_session_id)
+                or matching_queue.get_reservation_id(owner.user_id) or matching_queue.is_user_in_queue(owner.user_id)
+            ):
+                return
             await sio.emit('skip_failed', {'message': 'Skip failed, please try again'}, room=sid)
 
 
@@ -859,7 +1317,7 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def end_current_game(sid):
         """End ONLY the active game, keep the match session alive."""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     await sio.emit('error', {'message': 'Not authenticated'}, room=sid)
@@ -904,7 +1362,7 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def end_game_session(sid):
         """End the active match for both users from within a game."""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 is_guest = session.get('is_guest', False)
                 if not user_id:
@@ -918,7 +1376,8 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
                     'success': True,
                     'can_rejoin': False
                 }, room=sid)
-                await set_current_session_id(user_id, is_guest, None)
+                if not is_current_owner(session.get('owner')):
+                    return
                 return
 
             session_id = session_data['session_id']
@@ -955,10 +1414,11 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
                     'success': True,
                     'can_rejoin': False
                 }, room=sid)
-                await set_current_session_id(user_id, is_guest, None)
                 return
 
-            await sync_users_current_session(get_session_participants(session_data), None)
+            await sync_users_current_session(
+                get_session_participants(session_data), None, expected_session_id=result['session_id']
+            )
             await restore_room_waiting_state_for_user(user_id)
             if partner_id:
                 await restore_room_waiting_state_for_user(partner_id)
@@ -983,7 +1443,7 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
 
             sessions = get_sessions_collection()
             await sessions.update_one(
-                {'session_id': result['session_id']},
+                {'session_id': result['session_id'], 'end_reason': {'$ne': 'admin_disconnect'}},
                 {'$set': {
                     'status': 'ended',
                     'end_time': datetime.now(timezone.utc).isoformat(),
@@ -1002,7 +1462,7 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def block_user(sid, data):
         """Block a user and end session"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
@@ -1010,6 +1470,13 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
             blocked_id = data.get('blocked_id')
             if not blocked_id:
                 return
+
+            session_data = matching_queue.get_session(user_id)
+            session_id = (
+                session_data['session_id']
+                if session_data and matching_queue.get_partner_id(user_id) == blocked_id
+                else None
+            )
             
             # Store block in DB
             blocked_users = get_blocked_users_collection()
@@ -1020,13 +1487,21 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
                 'reason': data.get('reason', 'User blocked')
             })
             
+            if not is_current_owner(session.get('owner')):
+                return
             # End session
-            session_data = matching_queue.get_session(user_id)
-            partner_socket = matching_queue.get_partner_socket(user_id)
-            result = matching_queue.end_session(user_id, reason='blocked')
+            result = None
+            if session_id and is_current_match(session.get('owner'), session_id):
+                partner_socket = matching_queue.get_partner_socket(user_id)
+                result = matching_queue.end_session(
+                    user_id, reason='blocked', expected_session_id=session_id, expected_socket_id=sid,
+                )
             
             if result:
-                await sync_users_current_session(get_session_participants(session_data), None)
+                close_session_games(result['session_id'])
+                await sync_users_current_session(
+                    get_session_participants(session_data), None, expected_session_id=result['session_id']
+                )
                 await sio.emit('session_ended', {'reason': 'blocked', 'success': True}, room=sid)
                 await sio.emit('match_ended', {'reason': 'blocked'}, room=sid)
                 if partner_socket:
@@ -1036,7 +1511,7 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
                 # Update session in DB
                 sessions = get_sessions_collection()
                 await sessions.update_one(
-                    {'session_id': result['session_id']},
+                    {'session_id': result['session_id'], 'end_reason': {'$ne': 'admin_disconnect'}},
                     {'$set': {
                         'status': 'ended',
                         'end_time': datetime.now(timezone.utc).isoformat(),
@@ -1070,7 +1545,7 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
         5. Return message_confirmed event with final message data
         """
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     await sio.emit('message_failed', {
@@ -1154,6 +1629,8 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
                 'status': 'delivered'
             }
             
+            if not is_current_context(session.get('owner'), context):
+                return
             # Store in MongoDB FIRST (before emitting)
             messages_collection = get_messages_collection()
             try:
@@ -1177,9 +1654,10 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
                 }, room=sid)
                 return
             
-            # Add to in-memory session for active match contexts only
+            if not is_current_context(session.get('owner'), context):
+                return
             if context['context_type'] == 'match':
-                matching_queue.add_message(user_id, confirmed_message)
+                matching_queue.record_message(user_id, expected_session_id=room_id)
             
             # Get partner socket
             partner_socket = partner_data.get('socket_id') if partner_data else None
@@ -1207,13 +1685,15 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
         Called when user reconnects or refreshes while in active match.
         """
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     await sio.emit('error', {'message': 'Not authenticated'}, room=sid)
                     return
             
             context = await get_realtime_context(user_id, data.get('context_type'))
+            if not is_current_owner(session.get('owner')):
+                return
             if not context:
                 await sio.emit('chat_history', {'messages': [], 'session_id': None}, room=sid)
                 return
@@ -1228,6 +1708,8 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
             ).sort('timestamp', 1)  # Oldest first
             
             messages = await cursor.to_list(length=500)  # Max 500 messages
+            if not is_current_context(session.get('owner'), context):
+                return
             
             await sio.emit('chat_history', {
                 'session_id': room_id,
@@ -1244,24 +1726,24 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def rejoin_session(sid, data):
         """
         Rejoin an active session after reconnection.
-        Updates socket ID and fetches chat history.
+        Restores chat history after authentication has transferred ownership.
         """
+        started = perf_counter() if observe_realtime is not None else None
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     await sio.emit('error', {'message': 'Not authenticated'}, room=sid)
                     return
             
-            active_user_sockets[user_id] = sid
-
             context = await get_realtime_context(user_id, data.get('context_type'))
+            if not is_current_owner(session.get('owner')):
+                return
             if not context:
                 await sio.emit('session_not_found', {'message': 'No active session or room'}, room=sid)
+                if started is not None:
+                    observe_realtime("rejoin_not_found", (perf_counter() - started) * 1000)
                 return
-
-            if context['context_type'] == 'match':
-                matching_queue.update_socket_id(user_id, sid)
 
             room_id = context['session_id']
             partner_data = get_partner_from_context(context, user_id) or {}
@@ -1274,24 +1756,38 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
             ).sort('timestamp', 1)
             messages = await cursor.to_list(length=500)
             
+            owner = session.get('owner')
+            if not is_current_owner(owner):
+                return
+            if not is_current_context(owner, context):
+                await sio.emit('session_not_found', {'message': 'No active session or room'}, room=sid)
+                return
+
+            active_game = await get_active_game_state(room_id) if context['context_type'] == 'match' else None
+            if not is_current_context(owner, context):
+                return
             # Send session restored event with all data
             await sio.emit('session_restored', {
                 'session_id': room_id,
                 'partner': build_partner_payload(partner_data),
                 'messages': messages,
                 'created_at': context.get('created_at'),
-                'active_game': await get_active_game_state(room_id) if context['context_type'] == 'match' else None,
+                'active_game': active_game,
                 'context_type': context['context_type'],
                 'room_code': context.get('room_code')
             }, room=sid)
+
+            await restore_draw_canvas(owner, context)
             
-            # Notify partner of reconnection
+            # Notify the partner only while this restore still owns the context.
             partner_socket = partner_data.get('socket_id')
-            if partner_socket:
+            if partner_socket and is_current_context(owner, context):
                 await sio.emit('partner_reconnected', {
                     'user_id': user_id
                 }, room=partner_socket)
             
+            if started is not None:
+                observe_realtime("rejoin_restored", (perf_counter() - started) * 1000)
             logger.info(f"User {user_id} rejoined session {room_id}")
             
         except Exception as e:
@@ -1302,12 +1798,14 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def typing_start(sid, data=None):
         """Notify partner that user is typing"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
             
             context = await get_realtime_context(user_id, (data or {}).get('context_type'))
+            if not is_current_context(session.get('owner'), context):
+                return
             partner = get_partner_from_context(context, user_id)
             partner_socket = partner.get('socket_id') if partner else None
             if partner_socket:
@@ -1319,12 +1817,14 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def typing_stop(sid, data=None):
         """Notify partner that user stopped typing"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
             
             context = await get_realtime_context(user_id, (data or {}).get('context_type'))
+            if not is_current_context(session.get('owner'), context):
+                return
             partner = get_partner_from_context(context, user_id)
             partner_socket = partner.get('socket_id') if partner else None
             if partner_socket:
@@ -1340,7 +1840,7 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def start_feud_game(sid):
         """Start a Raccoon Feud game between matched users - PREMIUM ONLY"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 is_guest = session.get('is_guest', False)
                 if not user_id:
@@ -1348,6 +1848,8 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
             
             # ========== PREMIUM GAME ENFORCEMENT ==========
             allowed, message = await premium_guard.validate_game_access(user_id, 'Raccoon Feud', is_guest)
+            if not is_current_owner(session.get('owner')):
+                return
             if not allowed:
                 await sio.emit('premium_required', {
                     'feature': 'mini_games',
@@ -1372,22 +1874,29 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
             player1_is_guest = session_data['user1'].get('is_guest', False)
             player2_is_guest = session_data['user2'].get('is_guest', False)
             
-            # Increment games_played for both players
-            await stats_service.increment_games_played(player1_id, player1_is_guest)
-            await stats_service.increment_games_played(player2_id, player2_is_guest)
-            
-            # Mark game as active
-            matching_queue.set_game_active(user_id, 'feud')
-            
-            # Create game with usernames
-            game = feud_service.create_game(
-                session_id, 
-                player1_id, 
-                player2_id,
-                player1_username,
-                player2_username
-            )
-            
+            if uno_service.has_active_game(session_id):
+                await sio.emit('feud_error', {'message': 'UNO is already active'}, room=sid)
+                return
+
+            with track_competing_start(session_id):
+                # Increment games_played for both players
+                await stats_service.increment_games_played(player1_id, player1_is_guest)
+                await stats_service.increment_games_played(player2_id, player2_is_guest)
+
+                if not is_current_match(session.get('owner'), session_id):
+                    return
+                # Mark game as active
+                matching_queue.set_game_active(user_id, 'feud')
+
+                # Create game with usernames
+                game = feud_service.create_game(
+                    session_id,
+                    player1_id,
+                    player2_id,
+                    player1_username,
+                    player2_username
+                )
+
             # Notify both players
             player1_socket = session_data['user1']['socket_id']
             player2_socket = session_data['user2']['socket_id']
@@ -1412,14 +1921,14 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def feud_guess(sid, data):
         """Submit a guess in Raccoon Feud"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     logger.warning("Feud guess: No user_id in session")
                     return
             
             session_data = await get_realtime_context(user_id)
-            if not session_data:
+            if not is_current_context(session.get('owner'), session_data):
                 logger.warning(f"Feud guess: No active session for user {user_id}")
                 return
             
@@ -1451,6 +1960,8 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
             # Check if round ended (all answers claimed)
             if result.get('round_ended'):
                 # End the round
+                if not is_current_context(session.get('owner'), session_data):
+                    return
                 round_result = feud_service._end_round(
                     feud_service.active_games.get(session_id), 
                     reason='all_claimed'
@@ -1506,13 +2017,13 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def end_feud_game(sid):
         """End Feud game early"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
             
             session_data = await get_realtime_context(user_id)
-            if not session_data:
+            if not is_current_context(session.get('owner'), session_data):
                 return
             
             session_id = session_data['session_id']
@@ -1539,13 +2050,13 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def feud_skip_round(sid):
         """Skip the current round in Speed Feud"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
             
             session_data = await get_realtime_context(user_id)
-            if not session_data:
+            if not is_current_context(session.get('owner'), session_data):
                 return
             
             session_id = session_data['session_id']
@@ -1576,13 +2087,13 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def feud_time_up(sid):
         """Handle round timeout in Speed Feud"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
             
             session_data = await get_realtime_context(user_id)
-            if not session_data:
+            if not is_current_context(session.get('owner'), session_data):
                 return
             
             session_id = session_data['session_id']
@@ -1612,13 +2123,13 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def feud_next_round(sid):
         """Start next round in Speed Feud"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
             
             session_data = await get_realtime_context(user_id)
-            if not session_data:
+            if not is_current_context(session.get('owner'), session_data):
                 return
             
             session_id = session_data['session_id']
@@ -1681,12 +2192,14 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def webrtc_offer(sid, data):
         """Handle WebRTC offer"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
             
             context = await get_realtime_context(user_id, data.get('context_type'))
+            if not is_current_context(session.get('owner'), context):
+                return
             partner = get_partner_from_context(context, user_id)
             if not partner or not partner.get('socket_id'):
                 return
@@ -1706,12 +2219,14 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def webrtc_answer(sid, data):
         """Handle WebRTC answer"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
             
             context = await get_realtime_context(user_id, data.get('context_type'))
+            if not is_current_context(session.get('owner'), context):
+                return
             partner = get_partner_from_context(context, user_id)
             if not partner or not partner.get('socket_id'):
                 return
@@ -1731,12 +2246,14 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def webrtc_ice_candidate(sid, data):
         """Handle WebRTC ICE candidate"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
             
             context = await get_realtime_context(user_id, data.get('context_type'))
+            if not is_current_context(session.get('owner'), context):
+                return
             partner = get_partner_from_context(context, user_id)
             if not partner or not partner.get('socket_id'):
                 return
@@ -1755,12 +2272,14 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def webrtc_end_call(sid, data):
         """Handle WebRTC call end"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
             
             context = await get_realtime_context(user_id)
+            if not is_current_context(session.get('owner'), context):
+                return
             partner = get_partner_from_context(context, user_id)
             partner_socket = partner.get('socket_id') if partner else None
             if partner_socket:
@@ -1778,99 +2297,114 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     
     from services.uno_service import uno_service
     
+    async def announce_uno_start(session_id, claim, players, *, context_is_current, room_code=None):
+        for player in players:
+            recipient = active_user_sockets.get(player['user_id'])
+            if not uno_service.is_current_start(session_id, claim) or not context_is_current():
+                return
+            if not is_current_owner(recipient):
+                continue
+            if room_code is None and not is_current_match(recipient, session_id):
+                continue
+            if room_code is not None and not is_current_room(recipient, room_code):
+                continue
+            if claim.announced_to.get(recipient.user_id) == recipient.sid:
+                continue
+
+            state = uno_service.get_player_state(session_id, recipient.user_id)
+            if state is None:
+                continue
+            claim.announced_to[recipient.user_id] = recipient.sid
+            payload = {'game_state': state, 'started_by': claim.started_by}
+            if room_code is not None:
+                payload.update(room_code=room_code, context_type='room')
+            try:
+                await sio.emit('uno_game_started', payload, room=recipient.sid)
+            except Exception as exc:
+                # Delivery may have partially succeeded. Do not duplicate it
+                # on this SID. A replacement SID can request the same game.
+                logger.warning('UNO start delivery failed game_id=%s (%s)', claim.game_id, type(exc).__name__)
+
+    async def record_uno_start(claim, players):
+        results = await asyncio.gather(*(
+            stats_service.increment_games_played(player['user_id'], player.get('is_guest', False))
+            for player in players
+        ), return_exceptions=True)
+        if any(result is not True for result in results):
+            logger.warning('UNO start statistics incomplete game_id=%s', claim.game_id)
+
+    def other_game_is_active(session_id):
+        return any(
+            game and game['status'] == 'active'
+            for game in (feud_service.get_game(session_id), draw_game_service.get_game(session_id))
+        )
+
     @sio.event
     async def start_uno_game(sid):
-        """Start a new UNO game for the current match session"""
+        """Authorize and claim UNO for the match in which this request arrived."""
+        owner = None
+        session_id = None
         try:
-            async with sio.session(sid) as session:
-                user_id = session.get('user_id')
-                is_guest = session.get('is_guest', False)
-                
-                if not user_id:
-                    await sio.emit('uno_error', {'message': 'Not authenticated'}, room=sid)
-                    return
-            
-            # ALWAYS do a fresh backend premium check
-            is_premium, tier, expires = await premium_service.check_premium_status(user_id, is_guest)
-            
-            logger.info(f"[UNO] Start game request from {user_id}, premium={is_premium}, is_guest={is_guest}")
-            
+            async with owned_session(sid) as session:
+                owner = session.get('owner')
+            if not owner:
+                await sio.emit('uno_error', {'message': 'Not authenticated'}, room=sid)
+                return
+
+            match = matching_queue.get_session(owner.user_id)
+            session_id = match['session_id'] if match else None
+            token = uno_service.start_token(session_id) if session_id else None
+
+            is_premium, _, _ = await premium_service.check_premium_status(owner.user_id, owner.is_guest)
+            if not is_current_owner(owner):
+                return
+            if session_id and (not is_current_match(owner, session_id) or not uno_service.can_start(session_id, token)):
+                return
             if not is_premium:
                 await sio.emit('premium_required', {
-                    'game': 'UNO',
-                    'message': 'Premium subscription required to play UNO'
+                    'game': 'UNO', 'message': 'Premium subscription required to play UNO',
                 }, room=sid)
                 return
-            
-            # Get active session
-            session_data = matching_queue.get_session(user_id)
-            if not session_data:
-                logger.warning(f"No session found for user {user_id} trying to start UNO")
+            if not match:
                 await sio.emit('uno_error', {'message': 'No active match session. Please reconnect.'}, room=sid)
                 return
-            
-            room_id = session_data['session_id']
-            
-            # Get both players info
-            if session_data['user1']['user_id'] == user_id:
-                player1 = session_data['user1']
-                player2 = session_data['user2']
+            if competing_match_starts[session_id] or other_game_is_active(session_id):
+                await sio.emit('uno_error', {'message': 'Another game is already starting or active'}, room=sid)
+                return
+
+            players = (match['user1'], match['user2'])
+            if not all(is_current_match(active_user_sockets.get(player['user_id']), session_id) for player in players):
+                return
+            claim, created = uno_service.claim_start(session_id, token, players, owner.user_id)
+            if claim is None:
+                return
+            recipients = players if created else tuple(player for player in players if player['user_id'] == owner.user_id)
+
+            def match_is_current():
+                return all(is_current_match(active_user_sockets.get(player['user_id']), session_id) for player in players)
+
+            delivery = announce_uno_start(session_id, claim, recipients, context_is_current=match_is_current)
+            if created:
+                await asyncio.gather(delivery, record_uno_start(claim, players))
             else:
-                player1 = session_data['user2']
-                player2 = session_data['user1']
-            
-            # Increment games_played for both players
-            player1_is_guest = player1.get('is_guest', False)
-            player2_is_guest = player2.get('is_guest', False)
-            await stats_service.increment_games_played(player1['user_id'], player1_is_guest)
-            await stats_service.increment_games_played(player2['user_id'], player2_is_guest)
-            
-            # Create UNO game
-            uno_service.create_game(
-                session_id=room_id,
-                player1_id=player1['user_id'],
-                player2_id=player2['user_id'],
-                player1_username=player1.get('username', 'Player 1'),
-                player2_username=player2.get('username', 'Player 2')
-            )
-            
-            # Send game started to both players with their respective hands
-            player1_state = uno_service.get_player_state(room_id, player1['user_id'])
-            player2_state = uno_service.get_player_state(room_id, player2['user_id'])
-            
-            # Send to player 1
-            player1_socket = matching_queue.get_socket_id(player1['user_id'])
-            if player1_socket:
-                await sio.emit('uno_game_started', {
-                    'game_state': player1_state,
-                    'started_by': user_id
-                }, room=player1_socket)
-            
-            # Send to player 2
-            player2_socket = matching_queue.get_socket_id(player2['user_id'])
-            if player2_socket:
-                await sio.emit('uno_game_started', {
-                    'game_state': player2_state,
-                    'started_by': user_id
-                }, room=player2_socket)
-            
-            logger.info(f"UNO game started in session {room_id} by {user_id}")
-            
-        except Exception as e:
-            logger.error(f"Error starting UNO game: {e}")
-            await sio.emit('uno_error', {'message': 'Failed to start game'}, room=sid)
-    
+                await delivery
+
+        except Exception as exc:
+            logger.warning('UNO start failed (%s)', type(exc).__name__)
+            if session_id and is_current_match(owner, session_id):
+                await sio.emit('uno_error', {'message': 'Failed to start game'}, room=sid)
+
     @sio.event
     async def uno_play_card(sid, data):
         """Handle UNO card play"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
             
             session_data = await get_realtime_context(user_id)
-            if not session_data:
+            if not is_current_context(session.get('owner'), session_data):
                 return
             
             room_id = session_data['session_id']
@@ -1919,13 +2453,13 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def uno_draw_card(sid):
         """Handle UNO card draw"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
             
             session_data = await get_realtime_context(user_id)
-            if not session_data:
+            if not is_current_context(session.get('owner'), session_data):
                 return
             
             room_id = session_data['session_id']
@@ -1950,13 +2484,13 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def uno_call_uno(sid):
         """Handle UNO call"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
             
             session_data = await get_realtime_context(user_id)
-            if not session_data:
+            if not is_current_context(session.get('owner'), session_data):
                 return
             
             room_id = session_data['session_id']
@@ -1989,13 +2523,13 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def end_uno_game(sid):
         """End the current UNO game"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
             
             session_data = await get_realtime_context(user_id)
-            if not session_data:
+            if not is_current_context(session.get('owner'), session_data):
                 return
             
             room_id = session_data['session_id']
@@ -2069,7 +2603,7 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def create_room(sid, data=None):
         """Create a private room (premium only)"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id') or session.get('guest_id')
                 if not user_id:
                     await sio.emit('room_error', {'message': 'Not authenticated'}, room=sid)
@@ -2083,6 +2617,8 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
             
             logger.info(f"[ROOM] Create room request from {user_id}, premium={is_premium}, is_guest={is_guest}")
             
+            if not is_current_owner(session.get('owner')):
+                return
             result = room_service.create_room(user_id, username, is_premium)
             
             if 'error' in result:
@@ -2105,7 +2641,7 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def join_room(sid, data):
         """Join a private room by code"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id') or session.get('guest_id')
                 if not user_id:
                     await sio.emit('room_error', {'message': 'Not authenticated'}, room=sid)
@@ -2145,7 +2681,8 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def leave_room(sid, data=None):
         """Leave current room"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
+                owner = session.get('owner')
                 user_id = session.get('user_id') or session.get('guest_id')
                 if not user_id:
                     return
@@ -2156,29 +2693,105 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
                 await sio.emit('room_error', {'message': 'Not in a room'}, room=sid)
                 return
             
-            result = room_service.leave_room(user_id)
+            room = room_service.get_room(room_code)
+            room_game_ended = room and room.get('current_game') in ('uno', 'draw', 'feud')
+            if room:
+                attempt = room_match_attempts.get(room['room_id'])
+                if attempt:
+                    attempt.cancelled = True
+                close_session_games(room['room_id'])
+                if room_game_ended:
+                    room_service.end_room_game(room_code)
+            room_service.leave_room(user_id)
             
             # Leave socket room before notifying others
             await sio.leave_room(sid, f"room_{room_code}")
             
-            await sio.emit('room_left', {'success': True}, room=sid)
-            
-            if not result.get('room_destroyed'):
-                # Notify remaining members
-                await sio.emit('player_left', {
-                    'player_id': user_id,
-                    'room': result.get('room')
-                }, room=f"room_{room_code}")
-                await sio.emit('room_updated', result.get('room'), room=f"room_{room_code}")
+            if is_current_owner(owner) and room_service.get_player_room_code(user_id) is None:
+                await sio.emit('room_left', {'success': True}, room=sid)
+
+            for event in ('player_left', 'room_updated', 'room_game_ended'):
+                if (
+                    not room or room_service.get_room(room_code) is not room
+                    or room_service.get_player_room_code(user_id) == room_code
+                ):
+                    break
+                if event == 'room_game_ended' and (not room_game_ended or room['status'] != 'waiting'):
+                    break
+                state = room_service.get_room_state(room)
+                payload = {'player_id': user_id, 'room': state} if event == 'player_left' else state
+                await sio.emit(event, payload, room=f"room_{room_code}")
             
         except Exception as e:
             logger.error(f"Error leaving room: {e}")
     
+    async def start_room_uno(owner, room_code):
+        sid = owner.sid
+        error = room_service.room_game_start_error(room_code, owner.user_id)
+        if error:
+            await sio.emit('room_error', {'message': error}, room=sid)
+            return
+
+        room = room_service.get_room(room_code)
+        session_id = room['room_id']
+        player_ids = {player['id'] for player in room['players']}
+        token = uno_service.start_token(session_id)
+
+        def room_is_current():
+            return (
+                room_service.get_room(room_code) is room
+                and {player['id'] for player in room['players']} == player_ids
+            )
+
+        is_premium, _, _ = await premium_service.check_premium_status(owner.user_id, owner.is_guest)
+        if not is_current_room(owner, room_code) or not room_is_current() or not uno_service.can_start(session_id, token):
+            return
+        if not is_premium:
+            await sio.emit('premium_required', {
+                'game': 'UNO', 'message': 'Premium subscription required to play UNO',
+            }, room=sid)
+            return
+
+        live_players, error = await get_live_room_players(room_code)
+        if not is_current_room(owner, room_code) or not room_is_current() or not uno_service.can_start(session_id, token):
+            return
+        error = error or room_service.room_game_start_error(room_code, owner.user_id)
+        if not error and room['status'] == 'in_game' and room['current_game'] != 'uno':
+            error = 'Another game is already starting or active'
+        if error:
+            await sio.emit('room_error', {'message': error}, room=sid)
+            return
+        for player in live_players:
+            current = active_user_sockets.get(player['user_id'])
+            if not is_current_room(current, room_code) or current.sid != player['socket_id']:
+                return
+
+        claim, created = uno_service.claim_start(session_id, token, tuple(live_players), owner.user_id)
+        if claim is None:
+            return
+        if created:
+            try:
+                result = room_service.start_room_game(room_code, 'uno', owner.user_id)
+                if 'error' in result:
+                    raise RuntimeError('Room UNO could not be activated')
+            except Exception:
+                uno_service.end_game(session_id)
+                raise
+            try:
+                await sio.emit('room_game_started', {
+                    'game_type': 'uno', 'room': result['room'],
+                }, room=f'room_{room_code}')
+            except Exception as exc:
+                logger.warning('UNO room start delivery failed game_id=%s (%s)', claim.game_id, type(exc).__name__)
+
+        recipients = live_players if created else [player for player in live_players if player['user_id'] == owner.user_id]
+        await announce_uno_start(session_id, claim, recipients, context_is_current=room_is_current, room_code=room_code)
+
     @sio.event
     async def start_room_game(sid, data):
         """Start a game inside the room"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id') or session.get('guest_id')
                 is_guest = session.get('is_guest', False)
                 if not user_id:
@@ -2192,6 +2805,15 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
                 await sio.emit('room_error', {'message': 'Not in a room'}, room=sid)
                 return
             
+            if game_type == 'uno':
+                await start_room_uno(session['owner'], room_code)
+                return
+
+            room = room_service.get_room(room_code)
+            if room and uno_service.has_active_game(room['room_id']):
+                await sio.emit('room_error', {'message': 'UNO is already active'}, room=sid)
+                return
+
             result = room_service.start_room_game(room_code, game_type, user_id)
             
             if 'error' in result:
@@ -2205,9 +2827,13 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
             }, room=f"room_{room_code}")
 
             live_players, players_error = await get_live_room_players(room_code)
+            if not is_current_room(session.get('owner'), room_code) or room_service.get_room(room_code) is not room:
+                return
+            if room and (room.get('current_game') != game_type or uno_service.has_active_game(room['room_id'])):
+                return
             if players_error:
-                await sio.emit('room_error', {'message': players_error}, room=sid)
                 room_service.end_room_game(room_code)
+                await sio.emit('room_error', {'message': players_error}, room=sid)
                 return
 
             room = room_service.get_room(room_code)
@@ -2217,35 +2843,7 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
 
             room_session_id = room['room_id']
 
-            if game_type == 'uno':
-                is_premium, _tier, _expires = await premium_service.check_premium_status(user_id, is_guest)
-                if not is_premium:
-                    await sio.emit('premium_required', {
-                        'game': 'UNO',
-                        'message': 'Premium subscription required to play UNO'
-                    }, room=sid)
-                    room_service.end_room_game(room_code)
-                    return
-
-                player1, player2 = live_players[0], live_players[1]
-                uno_service.create_game(
-                    session_id=room_session_id,
-                    player1_id=player1['user_id'],
-                    player2_id=player2['user_id'],
-                    player1_username=player1.get('username', 'Player 1'),
-                    player2_username=player2.get('username', 'Player 2')
-                )
-
-                for current_player in (player1, player2):
-                    player_state = uno_service.get_player_state(room_session_id, current_player['user_id'])
-                    await sio.emit('uno_game_started', {
-                        'game_state': player_state,
-                        'started_by': user_id,
-                        'room_code': room_code,
-                        'context_type': 'room'
-                    }, room=current_player['socket_id'])
-
-            elif game_type == 'feud':
+            if game_type == 'feud':
                 player1, player2 = live_players[0], live_players[1]
                 feud_state = feud_service.create_game(
                     room_session_id,
@@ -2255,8 +2853,8 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
                     player2.get('username', 'Player 2')
                 )
                 if 'error' in feud_state:
-                    await sio.emit('room_error', {'message': feud_state['error']}, room=sid)
                     room_service.end_room_game(room_code)
+                    await sio.emit('room_error', {'message': feud_state['error']}, room=sid)
                     return
 
                 for current_player in (player1, player2):
@@ -2270,8 +2868,8 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
             elif game_type == 'draw':
                 draw_state = draw_game_service.create_game(room_session_id, live_players)
                 if 'error' in draw_state:
-                    await sio.emit('room_error', {'message': draw_state['error']}, room=sid)
                     room_service.end_room_game(room_code)
+                    await sio.emit('room_error', {'message': draw_state['error']}, room=sid)
                     return
 
                 for current_player in live_players:
@@ -2291,7 +2889,7 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def end_room_game(sid, data=None):
         """End current game in room"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id') or session.get('guest_id')
                 if not user_id:
                     return
@@ -2304,9 +2902,9 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
             room = room_service.get_room(room_code)
             room_session_id = room['room_id'] if room else None
 
-            if room and room.get('current_game') == 'uno' and room_session_id:
+            if room_session_id:
                 uno_service.end_game(room_session_id)
-            elif room and room.get('current_game') == 'feud' and room_session_id:
+            if room and room.get('current_game') == 'feud' and room_session_id:
                 feud_service.end_game(room_session_id)
             elif room and room.get('current_game') == 'draw' and room_session_id:
                 draw_game_service.end_game(room_session_id)
@@ -2321,68 +2919,104 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     
     @sio.event
     async def start_group_matching(sid, data=None):
-        """Start matchmaking for the entire room as a group"""
-        try:
-            async with sio.session(sid) as session:
-                user_id = session.get('user_id') or session.get('guest_id')
-                if not user_id:
-                    await sio.emit('room_error', {'message': 'Not authenticated'}, room=sid)
-                    return
-            
-            room_code = room_service.get_player_room_code(user_id)
-            
-            if not room_code:
-                await sio.emit('room_error', {'message': 'Not in a room'}, room=sid)
-                return
-            
-            result = room_service.start_group_matching(room_code, user_id)
-            
-            if 'error' in result:
-                await sio.emit('room_error', {'message': result['error']}, room=sid)
-                return
-            
-            # Notify all room members
-            await sio.emit('group_matching_started', {
-                'room': result['room'],
-                'group_size': result['group_size']
-            }, room=f"room_{room_code}")
+        """Reserve a durable match for the current two room members."""
+        async with owned_session(sid) as session:
+            owner = session.get('owner')
+        if not owner:
+            await sio.emit('room_error', {'message': 'Not authenticated'}, room=sid)
+            return
 
-            _match, error = await ensure_private_room_session(room_code, user_id)
+        room = room_service.get_player_room(owner.user_id)
+        if not room:
+            await sio.emit('room_error', {'message': 'Not in a room'}, room=sid)
+            return
+
+        room_id, room_code = room['room_id'], room['code']
+        if room_id in room_match_attempts:
+            return
+
+        previous_status = room['status'] if room['status'] != 'matching' else 'waiting'
+        result = room_service.start_group_matching(room_code, owner.user_id)
+        if 'error' in result:
+            await sio.emit('room_error', {'message': result['error']}, room=sid)
+            return
+
+        attempt = room_match_attempts[room_id] = RoomMatchAttempt()
+        player_ids = {player['id'] for player in room['players']}
+        completed = False
+
+        def room_is_current():
+            return (
+                not attempt.cancelled and is_current_room(owner, room_code)
+                and room_service.get_room(room_code) is room and room['status'] == 'matching'
+                and {player['id'] for player in room['players']} == player_ids
+            )
+
+        try:
+            await retry_match_operation(lambda: sio.emit('group_matching_started', {
+                'room': result['room'], 'group_size': result['group_size'],
+            }, room=f'room_{room_code}'), description='room matching notification')
+
+            players, error = await get_live_room_players(room_code)
+            if not room_is_current():
+                return
             if error:
                 await sio.emit('room_error', {'message': error}, room=sid)
                 return
-            
-        except Exception as e:
-            logger.error(f"Error starting group matching: {e}")
-            await sio.emit('room_error', {'message': 'Failed to start matching'}, room=sid)
-    
+
+            match = matching_queue.get_session(players[0]['user_id'])
+            if not match or {match['user1']['user_id'], match['user2']['user_id']} != player_ids:
+                match = matching_queue.create_direct_session(*players)
+                completed = match is not None and await commit_match(match, owner, room_is_current=room_is_current)
+            else:
+                completed = True
+
+            if completed:
+                await announce_match(match, room_code=room_code, initiator_id=owner.user_id)
+            elif not attempt.cancelled and is_current_room(owner, room_code):
+                await sio.emit('room_error', {'message': 'Failed to start matching'}, room=sid)
+        except Exception as exc:
+            logger.warning('Room match attempt failed (%s)', type(exc).__name__)
+            if is_current_room(owner, room_code):
+                await sio.emit('room_error', {'message': 'Failed to start matching'}, room=sid)
+        finally:
+            try:
+                if not completed and room_service.get_room(room_code) is room and room['status'] == 'matching':
+                    room['status'] = previous_status
+                    await retry_match_operation(lambda: sio.emit(
+                        'room_updated', room_service.get_room_state(room), room=f'room_{room_code}'
+                    ), description='room matching rollback notification')
+            finally:
+                del room_match_attempts[room_id]
+
     @sio.event
     async def stop_group_matching(sid, data=None):
-        """Stop group matching"""
+        """Stop group matching."""
         try:
-            async with sio.session(sid) as session:
-                user_id = session.get('user_id') or session.get('guest_id')
+            async with owned_session(sid) as session:
+                user_id = session.get('user_id')
                 if not user_id:
                     return
-            
-            room_code = room_service.get_player_room_code(user_id)
-            
-            if not room_code:
+
+            room = room_service.get_player_room(user_id)
+            if not room:
                 return
-            
-            result = room_service.stop_group_matching(room_code)
-            
+            attempt = room_match_attempts.get(room['room_id'])
+            if attempt:
+                attempt.cancelled = True
+            result = room_service.stop_group_matching(room['code'])
+
             if 'room' in result:
-                await sio.emit('group_matching_stopped', result['room'], room=f"room_{room_code}")
-            
+                await sio.emit('group_matching_stopped', result['room'], room=f"room_{room['code']}")
+
         except Exception as e:
             logger.error(f"Error stopping group matching: {e}")
-    
+
     @sio.event
     async def get_room_state(sid, data=None):
         """Get current room state"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id') or session.get('guest_id')
                 if not user_id:
                     return
@@ -2403,13 +3037,91 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     # DRAW & GUESS GAME HANDLERS
     # ============================================
     
-    from services.draw_game_service import draw_game_service
+    from services.draw_game_service import MAX_PENDING_CANVAS_CHANGES, draw_game_service
+
+    def is_current_draw_context(owner, context):
+        if not is_current_context(owner, context):
+            return False
+        if context['context_type'] == 'room':
+            room = room_service.get_player_room(owner.user_id)
+            return room is not None and room['room_id'] == context['session_id']
+        return True
+
+    def draw_game_for_user(user_id):
+        match = matching_queue.get_session(user_id)
+        if match is not None:
+            session_id = match['session_id']
+        else:
+            room = room_service.get_player_room(user_id)
+            session_id = room['room_id'] if room is not None else None
+        return session_id, draw_game_service.active_games.get(session_id)
+
+    async def restore_draw_canvas(owner, context):
+        if not is_current_draw_context(owner, context):
+            return
+        session_id = context['session_id']
+        game = draw_game_service.active_games.get(session_id)
+        if game is None or game['status'] != 'active':
+            return
+        async with game['canvas_lock']:
+            if (
+                not is_current_draw_context(owner, context)
+                or draw_game_service.active_games.get(session_id) is not game
+                or game['status'] != 'active'
+            ):
+                return
+            await sio.emit('draw_game_started', {
+                'game_state': draw_game_service.get_player_state(session_id, owner.user_id),
+                'started_by': owner.user_id,
+                'context_type': context['context_type'],
+                'room_code': context.get('room_code'),
+            }, room=owner.sid)
+
+    async def change_draw_canvas(sid, apply_change, event, payload):
+        async with owned_session(sid) as session:
+            owner = session.get('owner')
+        if owner is None:
+            return
+        session_id, game = draw_game_for_user(owner.user_id)
+        if session_id is None:
+            return
+        if game is None:
+            await sio.emit('draw_error', {'message': 'Game not found'}, room=sid)
+            return
+        if game['pending_canvas_changes'] >= MAX_PENDING_CANVAS_CHANGES:
+            await sio.emit('draw_error', {'message': 'Canvas is catching up. Try again.'}, room=sid)
+            return
+        round_number = game['current_round']
+        game['pending_canvas_changes'] += 1
+        try:
+            # Keep accepted strokes, undo, clear and reconnect snapshots ordered.
+            async with game['canvas_lock']:
+                context = await get_realtime_context(owner.user_id)
+                if (
+                    not is_current_draw_context(owner, context)
+                    or context['session_id'] != session_id
+                    or draw_game_service.active_games.get(session_id) is not game
+                    or game['current_round'] != round_number
+                ):
+                    return
+                result = apply_change(session_id, owner.user_id)
+                if 'error' in result:
+                    await sio.emit('draw_error', {'message': result['error']}, room=sid)
+                    return
+                for player in (context['user1'], context['user2']):
+                    if player is None or draw_game_service.active_games.get(session_id) is not game:
+                        continue
+                    recipient = active_user_sockets.get(player['user_id'])
+                    if is_current_draw_context(recipient, context):
+                        await sio.emit(event, payload(result), room=recipient.sid)
+        finally:
+            game['pending_canvas_changes'] -= 1
     
     @sio.event
     async def start_draw_game(sid):
         """Start a Draw & Guess game between matched users - PREMIUM ONLY"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 is_guest = session.get('is_guest', False)
                 if not user_id:
@@ -2418,6 +3130,8 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
             
             # ========== PREMIUM GAME ENFORCEMENT ==========
             allowed, message = await premium_guard.validate_game_access(user_id, 'Draw & Guess', is_guest)
+            if not is_current_owner(session.get('owner')):
+                return
             if not allowed:
                 await sio.emit('premium_required', {
                     'feature': 'mini_games',
@@ -2450,15 +3164,22 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
                 }
             ]
             
-            # Increment games_played for both players
-            player1_is_guest = session_data['user1'].get('is_guest', False)
-            player2_is_guest = session_data['user2'].get('is_guest', False)
-            await stats_service.increment_games_played(players[0]['user_id'], player1_is_guest)
-            await stats_service.increment_games_played(players[1]['user_id'], player2_is_guest)
-            
-            # Create game
-            game = draw_game_service.create_game(session_id, players)
-            
+            if uno_service.has_active_game(session_id):
+                await sio.emit('draw_error', {'message': 'UNO is already active'}, room=sid)
+                return
+
+            with track_competing_start(session_id):
+                # Increment games_played for both players
+                player1_is_guest = session_data['user1'].get('is_guest', False)
+                player2_is_guest = session_data['user2'].get('is_guest', False)
+                await stats_service.increment_games_played(players[0]['user_id'], player1_is_guest)
+                await stats_service.increment_games_played(players[1]['user_id'], player2_is_guest)
+
+                if not is_current_match(session.get('owner'), session_id):
+                    return
+                # Create game
+                game = draw_game_service.create_game(session_id, players)
+
             if 'error' in game:
                 await sio.emit('draw_error', {'message': game['error']}, room=sid)
                 return
@@ -2481,104 +3202,34 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     
     @sio.event
     async def draw_stroke(sid, data):
-        """Handle drawing stroke from drawer - broadcast to all players"""
-        try:
-            async with sio.session(sid) as session:
-                user_id = session.get('user_id')
-                if not user_id:
-                    return
-            
-            session_data = await get_realtime_context(user_id)
-            if not session_data:
-                return
-            
-            session_id = session_data['session_id']
-            stroke_data = data.get('stroke', {})
-            
-            result = draw_game_service.add_stroke(session_id, user_id, stroke_data)
-            
-            if 'error' in result:
-                await sio.emit('draw_error', {'message': result['error']}, room=sid)
-                return
-            
-            # Broadcast stroke to partner (drawer already has it locally)
-            partner_data = get_partner_from_context(session_data, user_id)
-            partner_socket = partner_data.get('socket_id') if partner_data else None
-            if partner_socket:
-                await sio.emit('draw_stroke_received', {
-                    'stroke': result['stroke']
-                }, room=partner_socket)
-            
-        except Exception as e:
-            logger.error(f"Error in draw_stroke: {e}")
-    
+        stroke = data.get('stroke') if isinstance(data, dict) else None
+        await change_draw_canvas(
+            sid, lambda session_id, user_id: draw_game_service.add_stroke(session_id, user_id, stroke),
+            'draw_stroke_received', lambda result: {'stroke': result['stroke']},
+        )
+
     @sio.event
     async def draw_undo(sid):
-        """Handle undo action from drawer"""
-        try:
-            async with sio.session(sid) as session:
-                user_id = session.get('user_id')
-                if not user_id:
-                    return
-            
-            session_data = await get_realtime_context(user_id)
-            if not session_data:
-                return
-            
-            session_id = session_data['session_id']
-            
-            result = draw_game_service.undo_stroke(session_id, user_id)
-            
-            if 'error' in result:
-                await sio.emit('draw_error', {'message': result['error']}, room=sid)
-                return
-            
-            # Broadcast undo to all players
-            await _emit_to_both_players(sio, session_data, 'draw_undo', {
-                'removed_stroke_id': result.get('removed_stroke_id')
-            })
-            
-        except Exception as e:
-            logger.error(f"Error in draw_undo: {e}")
-    
+        await change_draw_canvas(
+            sid, draw_game_service.undo_stroke,
+            'draw_undo', lambda result: {'removed_stroke_id': result.get('removed_stroke_id')},
+        )
+
     @sio.event
     async def draw_clear(sid):
-        """Handle clear canvas action from drawer"""
-        try:
-            async with sio.session(sid) as session:
-                user_id = session.get('user_id')
-                if not user_id:
-                    return
-            
-            session_data = await get_realtime_context(user_id)
-            if not session_data:
-                return
-            
-            session_id = session_data['session_id']
-            
-            result = draw_game_service.clear_canvas(session_id, user_id)
-            
-            if 'error' in result:
-                await sio.emit('draw_error', {'message': result['error']}, room=sid)
-                return
-            
-            # Broadcast clear to all players
-            await _emit_to_both_players(sio, session_data, 'draw_canvas_cleared', {})
-            
-        except Exception as e:
-            logger.error(f"Error in draw_clear: {e}")
-    
+        await change_draw_canvas(sid, draw_game_service.clear_canvas, 'draw_canvas_cleared', lambda _: {})
+
     @sio.event
     async def draw_guess(sid, data):
         """Handle guess submission"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
             
             session_data = await get_realtime_context(user_id)
-            if not session_data:
+            if not is_current_context(session.get('owner'), session_data):
                 return
             
             session_id = session_data['session_id']
@@ -2620,13 +3271,13 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def draw_skip_turn(sid):
         """Drawer skips their turn"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
             
             session_data = await get_realtime_context(user_id)
-            if not session_data:
+            if not is_current_context(session.get('owner'), session_data):
                 return
             
             session_id = session_data['session_id']
@@ -2655,7 +3306,7 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def draw_next_round(sid):
         """Start the next round"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
@@ -2666,26 +3317,26 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
             
             session_id = session_data['session_id']
             
-            result = draw_game_service.next_round(session_id)
-            
-            if 'error' in result:
-                await sio.emit('draw_error', {'message': result['error']}, room=sid)
+            game = draw_game_service.active_games.get(session_id)
+            if game is None:
+                await sio.emit('draw_error', {'message': 'Game not found'}, room=sid)
                 return
-            
-            # Send updated state to both players
-            for player_id in [session_data['user1']['user_id'], session_data['user2']['user_id']]:
-                player_state = draw_game_service.get_player_state(session_id, player_id)
-                player_socket = (
-                    session_data['user1'].get('socket_id') if session_data['user1']['user_id'] == player_id
-                    else session_data['user2'].get('socket_id')
-                ) or matching_queue.get_socket_id(player_id)
-                if player_socket:
-                    await sio.emit('draw_round_started', {
-                        'round': result['round'],
-                        'drawer_id': result['drawer_id'],
-                        'game_state': player_state
-                    }, room=player_socket)
-            
+            round_number = game['current_round']
+            async with game['canvas_lock']:
+                if (
+                    not is_current_match(session.get('owner'), session_id)
+                    or draw_game_service.active_games.get(session_id) is not game
+                    or game['current_round'] != round_number
+                ):
+                    return
+                result = draw_game_service.next_round(session_id)
+                if 'error' in result:
+                    await sio.emit('draw_error', {'message': result['error']}, room=sid)
+                    return
+                await _emit_draw_state_to_both(sio, session_data, session_id, 'draw_round_started', {
+                    'round': result['round'], 'drawer_id': result['drawer_id']
+                })
+
             logger.info(f"Draw & Guess round {result['round']} started in session {session_id}")
             
         except Exception as e:
@@ -2695,13 +3346,13 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def draw_time_up(sid):
         """Handle round timeout"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
             
             session_data = await get_realtime_context(user_id)
-            if not session_data:
+            if not is_current_context(session.get('owner'), session_data):
                 return
             
             session_id = session_data['session_id']
@@ -2734,17 +3385,23 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
     async def end_draw_game(sid):
         """End the Draw & Guess game early"""
         try:
-            async with sio.session(sid) as session:
+            async with owned_session(sid) as session:
                 user_id = session.get('user_id')
                 if not user_id:
                     return
             
-            session_data = await get_realtime_context(user_id)
-            if not session_data:
+            session_id, game = draw_game_for_user(user_id)
+            if game is None:
                 return
-            
-            session_id = session_data['session_id']
-            
+
+            session_data = await get_realtime_context(user_id)
+            if (
+                not is_current_draw_context(session.get('owner'), session_data)
+                or session_data['session_id'] != session_id
+                or draw_game_service.active_games.get(session_id) is not game
+            ):
+                return
+
             draw_game_service.end_game(session_id)
             
             # Notify both players
@@ -2817,3 +3474,5 @@ async def register_socket_handlers(sio: socketio.AsyncServer):
             await sio.emit('draw_game_ended', game_end_data, room=player1_socket)
         if player2_socket:
             await sio.emit('draw_game_ended', game_end_data, room=player2_socket)
+
+    return drain_realtime_writes, revoke_socket_tokens, force_end_match

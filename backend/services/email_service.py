@@ -1,17 +1,25 @@
-"""
-Transactional email sending via Resend.
-
-Both send functions fall back to logging the code if actual delivery fails
-(e.g. the sending domain isn't verified in Resend yet), so the flows keep
-working end-to-end. Once the domain is verified, delivery starts working
-automatically with no further code changes needed.
-"""
+"""Transactional email sending via Resend."""
 
 import os
 import logging
+from contextvars import ContextVar
+
 import httpx
 
 logger = logging.getLogger(__name__)
+_email_request = ContextVar('email_request', default=False)
+
+
+def _filter_transport_log(_record: logging.LogRecord) -> bool:
+    return not _email_request.get()
+
+
+# HTTP transport traces can contain response headers and exception details.
+for _logger_name in (
+    'httpx', 'httpcore.connection', 'httpcore.http11', 'httpcore.http2',
+    'httpcore.proxy', 'httpcore.socks',
+):
+    logging.getLogger(_logger_name).addFilter(_filter_transport_log)
 
 RESEND_API_KEY = os.environ.get('RESEND_API_KEY')
 EMAIL_FROM = os.environ.get('EMAIL_FROM', 'Raccoon App <noreply@raccoon.com.co>')
@@ -21,10 +29,12 @@ RESEND_API_URL = 'https://api.resend.com/emails'
 
 
 async def _send_email(to_email: str, subject: str, html: str) -> bool:
-    """Sends an email via Resend. Returns True only if actually delivered."""
+    """Send an email via Resend and report whether the request was accepted."""
     if not RESEND_API_KEY:
+        logger.warning("Email send skipped (provider_not_configured)")
         return False
 
+    request_context = _email_request.set(True)
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             response = await client.post(
@@ -33,12 +43,20 @@ async def _send_email(to_email: str, subject: str, html: str) -> bool:
                 json={'from': EMAIL_FROM, 'to': [to_email], 'subject': subject, 'html': html}
             )
         if response.status_code >= 400:
-            logger.warning(f"Resend send failed ({response.status_code}): {response.text}")
+            logger.warning("Email send failed (provider_http_error, status=%d)", response.status_code)
             return False
         return True
-    except Exception as e:
-        logger.warning(f"Resend send error: {e}")
+    except httpx.TimeoutException:
+        logger.warning("Email send failed (provider_timeout)")
         return False
+    except httpx.RequestError:
+        logger.warning("Email send failed (provider_transport_error)")
+        return False
+    except Exception:
+        logger.warning("Email send failed (provider_error)")
+        return False
+    finally:
+        _email_request.reset(request_context)
 
 
 def _email_wrapper(preheader: str, body_html: str) -> str:
@@ -118,7 +136,7 @@ def _code_html(code: str) -> str:
 
 
 async def send_password_reset_email(to_email: str, code: str) -> None:
-    """Sends the password-reset code, or logs it if delivery fails."""
+    """Send the password-reset code."""
     body = f"""
       <h1 style="font-family:Arial,sans-serif;color:#ffffff !important;font-size:22px;margin:0 0 12px 0;text-align:center;">
         Reset your password
@@ -138,15 +156,14 @@ async def send_password_reset_email(to_email: str, code: str) -> None:
     html = _email_wrapper('Your Raccoon App password reset code', body)
 
     delivered = await _send_email(to_email, 'Your Raccoon App password reset code 🦝', html)
-    if not delivered:
-        logger.warning(
-            f"[EMAIL NOT DELIVERED - code logged for manual testing] "
-            f"Password reset code for {to_email}: {code}"
-        )
+    if delivered:
+        logger.debug("Email send accepted (password_reset)")
+    else:
+        logger.warning("Email send unsuccessful (password_reset)")
 
 
 async def send_verification_email(to_email: str, code: str) -> None:
-    """Sends the email-verification code, or logs it if delivery fails."""
+    """Send the email-verification code."""
     body = f"""
       <h1 style="font-family:Arial,sans-serif;color:#ffffff !important;font-size:22px;margin:0 0 12px 0;text-align:center;">
         Verify your email
@@ -165,8 +182,7 @@ async def send_verification_email(to_email: str, code: str) -> None:
     html = _email_wrapper('Your Raccoon App verification code', body)
 
     delivered = await _send_email(to_email, 'Your Raccoon App verification code 🦝', html)
-    if not delivered:
-        logger.warning(
-            f"[EMAIL NOT DELIVERED - code logged for manual testing] "
-            f"Verification code for {to_email}: {code}"
-        )
+    if delivered:
+        logger.debug("Email send accepted (verification)")
+    else:
+        logger.warning("Email send unsuccessful (verification)")

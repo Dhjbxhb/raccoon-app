@@ -8,14 +8,12 @@ Handles all payment-related endpoints including:
 - Stripe webhook processing
 """
 
-from fastapi import APIRouter, Depends, HTTPException, Header, Request, BackgroundTasks
+from fastapi import APIRouter, Depends, HTTPException, Header, Request
 from pydantic import BaseModel
 from typing import Optional
 from datetime import datetime, timezone
 import os
-import json
-import hmac
-import hashlib
+import stripe
 
 from services.auth_service import AuthService
 from services.subscription_service import subscription_service
@@ -30,6 +28,7 @@ router = APIRouter(prefix="/payments", tags=["payments"])
 STRIPE_SECRET_KEY = os.environ.get('STRIPE_SECRET_KEY')
 STRIPE_WEBHOOK_SECRET = os.environ.get('STRIPE_WEBHOOK_SECRET')
 STRIPE_ENABLED = bool(STRIPE_SECRET_KEY)
+STRIPE_WEBHOOK_VERIFY_ENABLED = os.environ.get('STRIPE_WEBHOOK_VERIFY_ENABLED') == 'true'
 
 
 # ============================================
@@ -356,43 +355,24 @@ async def reactivate_subscription(user = Depends(get_current_user)):
 # ============================================
 
 @router.post("/webhook/stripe")
-async def stripe_webhook(request: Request, background_tasks: BackgroundTasks):
-    """
-    Handle Stripe webhook events.
-    
-    Important events handled:
-    - checkout.session.completed: Payment successful
-    - invoice.paid: Subscription renewed
-    - invoice.payment_failed: Payment failed
-    - customer.subscription.deleted: Subscription cancelled
-    - customer.subscription.updated: Subscription modified
-    """
-    payload = await request.body()
-    if not STRIPE_ENABLED:
-        return {'received': True, 'note': 'Stripe not configured'}
-    
-    if not STRIPE_WEBHOOK_SECRET:
-        raise HTTPException(status_code=500, detail="Webhook secret not configured")
-    
-    # Verify webhook signature
+async def stripe_webhook(request: Request):
+    """Verify deliveries on explicit opt-in while event processing is paused."""
+    if not STRIPE_WEBHOOK_VERIFY_ENABLED or not STRIPE_WEBHOOK_SECRET:
+        raise HTTPException(status_code=503, detail="Stripe webhook unavailable")
+
+    signature = request.headers.get("Stripe-Signature")
+    if not signature:
+        raise HTTPException(status_code=400, detail="Invalid Stripe webhook")
+
     try:
-        # import stripe
-        # event = stripe.Webhook.construct_event(
-        #     payload, sig_header, STRIPE_WEBHOOK_SECRET
-        # )
-        
-        # For now, parse payload directly (replace with Stripe verification)
-        event = json.loads(payload)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Webhook error: {str(e)}")
-    
-    event_type = event.get('type')
-    data = event.get('data', {}).get('object', {})
-    
-    # Process webhook in background
-    background_tasks.add_task(process_stripe_event, event_type, data)
-    
-    return {'received': True}
+        stripe.Webhook.construct_event(
+            await request.body(), signature, STRIPE_WEBHOOK_SECRET
+        )
+    except (ValueError, stripe.SignatureVerificationError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid Stripe webhook") from exc
+
+    # Acknowledge deliveries only once they can be persisted and processed safely.
+    raise HTTPException(status_code=503, detail="Stripe webhook processing paused")
 
 
 async def process_stripe_event(event_type: str, data: dict):

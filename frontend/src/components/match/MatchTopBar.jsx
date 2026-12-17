@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ArrowLeft, Star, Globe, Flag, SkipForward, Shield, Clock, Loader2 } from 'lucide-react';
+import { ArrowLeft, Star, Globe, Flag, PhoneOff, SkipForward, Shield, Clock, Loader2 } from 'lucide-react';
 
 /**
  * MatchTopBar - Premium top bar for live match controls
@@ -17,6 +17,7 @@ const MatchTopBar = ({
   sessionDuration = 0,
   onReport,
   onSkip,
+  onLeave,
   onBack,
   isSearching = false,
   isSkipping = false
@@ -160,6 +161,16 @@ const MatchTopBar = ({
                 <span>Skip</span>
               </>
             )}
+          </button>
+          <button
+            type="button"
+            onClick={onLeave}
+            className="match-topbar__leave"
+            data-testid="leave-button"
+            aria-label="Leave match and return to dashboard"
+          >
+            <PhoneOff size={16} />
+            <span>Leave</span>
           </button>
         </div>
       </div>

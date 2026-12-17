@@ -13,12 +13,13 @@ Features:
 - Queue statistics
 """
 
-from typing import Dict, List, Optional, Set
+from typing import Callable, Dict, List, Optional, Set
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 import logging
 import uuid
 import threading
+from time import perf_counter
 
 from services.continent_service import get_continent
 
@@ -43,6 +44,7 @@ class QueueEntry:
     date_of_birth: Optional[str] = None
     country_flag: Optional[str] = None
     joined_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    queued_at: Optional[float] = None
 
 
 @dataclass  
@@ -56,8 +58,15 @@ class ActiveSession:
     user1_data: dict
     user2_data: dict
     created_at: datetime
-    messages: List[dict] = field(default_factory=list)
+    message_count: int = 0
     game_active: Optional[str] = None
+
+
+@dataclass
+class MatchReservation:
+    session: ActiveSession
+    waiting: tuple[QueueEntry, ...]
+    cancelled_by: set[str] = field(default_factory=set)
 
 
 class MatchingQueue:
@@ -88,6 +97,8 @@ class MatchingQueue:
         
         # User to session mapping: {user_id: session_id}
         self.user_sessions: Dict[str, str] = {}
+        self._reservations: dict[str, MatchReservation] = {}
+        self._reserved_users: dict[str, str] = {}
         
         # Socket to user mapping: {socket_id: user_id}
         self.socket_users: Dict[str, str] = {}
@@ -102,7 +113,9 @@ class MatchingQueue:
         user_id: str, 
         user_data: dict, 
         gender_filter: str = 'any', 
-        country_filter: str = 'ANY'
+        country_filter: str = 'ANY',
+        *,
+        observe: Callable[[str, float], None] | None = None,
     ) -> Optional[dict]:
         """
         Add user to queue and try to find a match.
@@ -117,15 +130,13 @@ class MatchingQueue:
             Match session data if match found, None if added to queue
         """
         with self._lock:
-            # Prevent duplicate entries
+            if user_id in self.user_sessions or user_id in self._reserved_users:
+                return None
+
+            # Preserve the existing ability to change filters while waiting.
             if user_id in self.users_in_queue:
                 logger.warning(f"User {user_id} already in queue, removing old entry")
                 self._remove_from_queue_unsafe(user_id)
-            
-            # Check if user already in active session
-            if user_id in self.user_sessions:
-                logger.warning(f"User {user_id} already in active session")
-                return None
             
             # Normalize filters
             gender_filter = (gender_filter or 'any').lower()
@@ -162,7 +173,7 @@ class MatchingQueue:
                 self.socket_users[entry.socket_id] = user_id
             
             # Try to find a match using progressive relaxation
-            match = self._find_match_progressive(entry)
+            match = self._find_match_progressive(entry, observe=observe)
             if match:
                 return match
             
@@ -171,6 +182,8 @@ class MatchingQueue:
             # under the gender the searcher wants, so that bucket has to hold
             # people who actually ARE that gender for it to find anyone.
             bucket = entry.gender if entry.gender in ('male', 'female') else 'any'
+            if observe is not None:
+                entry.queued_at = perf_counter()
             self.queues[bucket].append(entry)
             self.users_in_queue.add(user_id)
 
@@ -183,7 +196,7 @@ class MatchingQueue:
 
             return None
     
-    def _find_match_progressive(self, entry: QueueEntry) -> Optional[dict]:
+    def _find_match_progressive(self, entry: QueueEntry, *, observe=None) -> Optional[dict]:
         """
         Strict match only - both gender and continent filters are exactly
         honored. Neither is silently relaxed here: Gender Filter has no
@@ -192,7 +205,7 @@ class MatchingQueue:
         rejoin after a short timeout (see join_queue in socket_handlers.py),
         not a silent retry a user would never notice happened.
         """
-        match = self._try_match(entry, strict_country=True, strict_gender=True)
+        match = self._try_match(entry, strict_country=True, strict_gender=True, observe=observe)
         if match:
             logger.info(f"Match found for {entry.user_id}")
         return match
@@ -201,11 +214,14 @@ class MatchingQueue:
         self, 
         entry: QueueEntry, 
         strict_country: bool = True, 
-        strict_gender: bool = True
+        strict_gender: bool = True,
+        *,
+        observe=None,
     ) -> Optional[dict]:
         """
         Try to find a compatible match in the queues.
         """
+        scan_started = perf_counter() if observe is not None else None
         # Determine which queues to search
         if strict_gender and entry.gender_filter != 'any':
             search_queues = [entry.gender_filter]
@@ -220,12 +236,19 @@ class MatchingQueue:
             
             for potential_match in sorted_queue:
                 if self._is_compatible(entry, potential_match, strict_country, strict_gender):
+                    if observe is not None:
+                        matched_at = perf_counter()
+                        observe("match_scan_found", (matched_at - scan_started) * 1000)
+                        if potential_match.queued_at is not None:
+                            observe("match_queue_wait", (matched_at - potential_match.queued_at) * 1000)
                     # Match found! Remove from queue
                     self._remove_entry_from_queue(potential_match)
                     
                     # Create session
-                    return self._create_session(entry, potential_match)
+                    return self._reserve_session(entry, potential_match, waiting=(potential_match,))
         
+        if observe is not None:
+            observe("match_scan_waiting", (perf_counter() - scan_started) * 1000)
         return None
     
     def _is_compatible(
@@ -267,8 +290,11 @@ class MatchingQueue:
 
         return True
     
-    def _create_session(self, user1: QueueEntry, user2: QueueEntry, session_id_override: Optional[str] = None) -> dict:
-        """Create a new match session."""
+    def _reserve_session(
+        self, user1: QueueEntry, user2: QueueEntry, *, waiting: tuple[QueueEntry, ...],
+        session_id_override: Optional[str] = None,
+    ) -> dict:
+        """Claim both users before either session becomes visible."""
         session_id = session_id_override or str(uuid.uuid4())
         now = datetime.now(timezone.utc)
         
@@ -309,12 +335,9 @@ class MatchingQueue:
             created_at=now
         )
         
-        # Store session
-        self.active_sessions[session_id] = session
-        self.user_sessions[user1.user_id] = session_id
-        self.user_sessions[user2.user_id] = session_id
-        
-        logger.info(f"Session {session_id} created: {user1.user_id} <-> {user2.user_id}")
+        self._reservations[session_id] = MatchReservation(session, waiting)
+        self._reserved_users[user1.user_id] = session_id
+        self._reserved_users[user2.user_id] = session_id
         
         # Return data for socket emission
         return {
@@ -324,21 +347,21 @@ class MatchingQueue:
             'created_at': now.isoformat()
         }
 
-    def create_direct_session(self, user1_data: dict, user2_data: dict, session_id_override: Optional[str] = None) -> dict:
-        """Create a direct session between two known users without using the queue."""
+    def create_direct_session(
+        self, user1_data: dict, user2_data: dict, session_id_override: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Reserve a direct match without displacing an existing match or reservation."""
         with self._lock:
-            participants = [user1_data, user2_data]
-
-            for participant in participants:
-                user_id = participant.get('user_id')
-                if not user_id:
-                    continue
-
-                if user_id in self.users_in_queue:
-                    self._remove_from_queue_unsafe(user_id)
-
-                if user_id in self.user_sessions:
-                    self.force_cleanup_user(user_id)
+            user_ids = {user1_data.get('user_id'), user2_data.get('user_id')}
+            if len(user_ids) != 2 or not all(user_ids):
+                return None
+            if any(user in self.user_sessions or user in self._reserved_users for user in user_ids):
+                return None
+            if session_id_override in self.active_sessions or session_id_override in self._reservations:
+                return None
+            waiting = tuple(entry for queue in self.queues.values() for entry in queue if entry.user_id in user_ids)
+            for entry in waiting:
+                self._remove_entry_from_queue(entry)
 
             entry1 = QueueEntry(
                 user_id=user1_data.get('user_id', ''),
@@ -379,7 +402,74 @@ class MatchingQueue:
             if entry2.socket_id:
                 self.socket_users[entry2.socket_id] = entry2.user_id
 
-            return self._create_session(entry1, entry2, session_id_override=session_id_override)
+            return self._reserve_session(entry1, entry2, waiting=waiting, session_id_override=session_id_override)
+
+    def get_reservation_id(self, user_id: str) -> Optional[str]:
+        with self._lock:
+            return self._reserved_users.get(user_id)
+
+    def has_reservation(self, session_id: str) -> bool:
+        with self._lock:
+            return session_id in self._reservations
+
+    def can_commit_reservation(self, session_id: str) -> bool:
+        with self._lock:
+            reservation = self._reservations.get(session_id)
+            return reservation is not None and not reservation.cancelled_by
+
+    def cancel_reservation(self, user_id: str, socket_id: str, *, session_id: Optional[str] = None) -> bool:
+        with self._lock:
+            current_id = self._reserved_users.get(user_id)
+            if session_id is not None and current_id != session_id:
+                return False
+            reservation = self._reservations.get(current_id)
+            if reservation is None:
+                return False
+            session = reservation.session
+            expected_socket = session.user1_socket if user_id == session.user1_id else session.user2_socket
+            if socket_id != expected_socket:
+                return False
+            reservation.cancelled_by.add(user_id)
+            return True
+
+    def _release_reservation(self, session_id: str) -> Optional[MatchReservation]:
+        reservation = self._reservations.pop(session_id, None)
+        if reservation is not None:
+            session = reservation.session
+            for user_id in (session.user1_id, session.user2_id):
+                if self._reserved_users.get(user_id) == session_id:
+                    del self._reserved_users[user_id]
+        return reservation
+
+    def commit_reservation(self, session_id: str) -> bool:
+        with self._lock:
+            if not self.can_commit_reservation(session_id):
+                return False
+            session = self._release_reservation(session_id).session
+            self.active_sessions[session_id] = session
+            for user_id, sid in ((session.user1_id, session.user1_socket), (session.user2_id, session.user2_socket)):
+                self.user_sessions[user_id] = session_id
+                if sid:
+                    self.socket_users[sid] = user_id
+            return True
+
+    def rollback_reservation(self, session_id: str, requeue: set[str]) -> None:
+        with self._lock:
+            reservation = self._release_reservation(session_id)
+            if reservation is None:
+                return
+            session = reservation.session
+            for uid, sid in ((session.user1_id, session.user1_socket), (session.user2_id, session.user2_socket)):
+                if self.socket_users.get(sid) == uid:
+                    del self.socket_users[sid]
+            for entry in reservation.waiting:
+                if entry.user_id in requeue and entry.user_id not in reservation.cancelled_by:
+                    bucket = entry.gender if entry.gender in ('male', 'female') else 'any'
+                    self.queues[bucket].append(entry)
+                    self.queues[bucket].sort(key=lambda item: item.joined_at)
+                    self.users_in_queue.add(entry.user_id)
+                    if entry.socket_id:
+                        self.socket_users[entry.socket_id] = entry.user_id
     
     def _remove_entry_from_queue(self, entry: QueueEntry) -> None:
         """Remove a specific entry from all queues (internal use)."""
@@ -393,7 +483,7 @@ class MatchingQueue:
         if entry.socket_id in self.socket_users:
             del self.socket_users[entry.socket_id]
     
-    def _remove_from_queue_unsafe(self, user_id: str) -> bool:
+    def _remove_from_queue_unsafe(self, user_id: str, *, observe=None) -> bool:
         """Remove user from queue (no lock, internal use)."""
         removed = False
         for queue_name, queue in self.queues.items():
@@ -402,21 +492,26 @@ class MatchingQueue:
                     if entry.socket_id in self.socket_users:
                         del self.socket_users[entry.socket_id]
                     queue.pop(i)
+                    if observe is not None and entry.queued_at is not None:
+                        observe("queue_cancel_wait", (perf_counter() - entry.queued_at) * 1000)
                     removed = True
                     break
         
         self.users_in_queue.discard(user_id)
         return removed
     
-    def remove_from_queue(self, user_id: str) -> bool:
+    def remove_from_queue(self, user_id: str, *, observe=None) -> bool:
         """Remove user from all queues."""
         with self._lock:
-            removed = self._remove_from_queue_unsafe(user_id)
+            removed = self._remove_from_queue_unsafe(user_id, observe=observe)
             if removed:
                 logger.info(f"User {user_id} removed from queue")
             return removed
     
-    def end_session(self, user_id: str, reason: str = 'disconnected') -> Optional[dict]:
+    def end_session(
+        self, user_id: str, reason: str = 'disconnected', *,
+        expected_session_id: Optional[str] = None, expected_socket_id: Optional[str] = None,
+    ) -> Optional[dict]:
         """
         End a user's active session.
         
@@ -431,12 +526,19 @@ class MatchingQueue:
             session_id = self.user_sessions.get(user_id)
             if not session_id:
                 return None
+            if expected_session_id is not None and session_id != expected_session_id:
+                return None
             
             session = self.active_sessions.get(session_id)
             if not session:
                 # Clean up orphaned mapping
                 del self.user_sessions[user_id]
                 return None
+
+            if expected_socket_id is not None:
+                socket_id = session.user1_socket if session.user1_id == user_id else session.user2_socket
+                if socket_id != expected_socket_id:
+                    return None
             
             # Calculate duration
             now = datetime.now(timezone.utc)
@@ -455,7 +557,7 @@ class MatchingQueue:
                 'ended_by': user_id,
                 'end_reason': reason,
                 'duration_seconds': int(duration),
-                'message_count': len(session.messages),
+                'message_count': session.message_count,
                 'game_played': session.game_active,
                 'session': {
                     'user1_id': session.user1_id,
@@ -500,7 +602,6 @@ class MatchingQueue:
                 'user1': session.user1_data,
                 'user2': session.user2_data,
                 'created_at': session.created_at.isoformat(),
-                'messages': session.messages,
                 'game_active': session.game_active
             }
     
@@ -521,10 +622,18 @@ class MatchingQueue:
                 return session.user1_socket
     
     def update_socket_id(self, user_id: str, new_socket_id: str) -> None:
-        """Update user's socket ID (for reconnection handling)."""
+        """Transfer queue or match routing to the current socket."""
         with self._lock:
             session_id = self.user_sessions.get(user_id)
             if not session_id:
+                if user_id in self.users_in_queue:
+                    for queue in self.queues.values():
+                        for entry in queue:
+                            if entry.user_id == user_id:
+                                self.socket_users.pop(entry.socket_id, None)
+                                entry.socket_id = new_socket_id
+                                self.socket_users[new_socket_id] = user_id
+                                return
                 return
             
             session = self.active_sessions.get(session_id)
@@ -546,18 +655,18 @@ class MatchingQueue:
                 del self.socket_users[old_socket]
             self.socket_users[new_socket_id] = user_id
     
-    def add_message(self, user_id: str, message: dict) -> bool:
-        """Add a message to the session."""
+    def record_message(self, user_id: str, *, expected_session_id: str) -> bool:
+        """Count a confirmed message in the live session that accepted it."""
         with self._lock:
             session_id = self.user_sessions.get(user_id)
-            if not session_id:
+            if session_id != expected_session_id:
                 return False
             
             session = self.active_sessions.get(session_id)
             if not session:
                 return False
             
-            session.messages.append(message)
+            session.message_count += 1
             return True
     
     def set_game_active(self, user_id: str, game_type: str) -> bool:

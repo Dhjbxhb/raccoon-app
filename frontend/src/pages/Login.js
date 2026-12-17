@@ -12,7 +12,6 @@ import {
   AuthFooterLink
 } from '@/components/auth/AuthComponents';
 import { SocialAuthSection } from '@/components/auth/SocialAuthButtons';
-import PhoneAuthSection from '@/components/auth/PhoneAuthSection';
 import { signInWithGoogle, isFirebaseReady } from '@/services/firebase.service';
 import { 
   validateLoginForm, 
@@ -23,6 +22,35 @@ import {
 } from '@/utils/auth';
 
 const API_URL = process.env.REACT_APP_BACKEND_URL + '/api';
+
+function PhoneLogin({ onVerified, disabled }) {
+  const [PhoneAuthSection, setPhoneAuthSection] = useState(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    import('@/components/auth/PhoneAuthSection').then(
+      ({ default: Form }) => { if (active) setPhoneAuthSection(() => Form); },
+      () => { if (active) setFailed(true); },
+    );
+    return () => { active = false; };
+  }, [attempt]);
+
+  if (failed) {
+    return (
+      <div className="text-sm text-red-400">
+        <p role="alert">Phone sign-in could not load.</p>
+        <button type="button" className="mt-2 underline" onClick={() => {
+          setFailed(false);
+          setAttempt(previous => previous + 1);
+        }}>Try again</button>
+      </div>
+    );
+  }
+  if (!PhoneAuthSection) return <p role="status" className="text-sm text-gray-400">Loading phone sign-in…</p>;
+  return <PhoneAuthSection onVerified={onVerified} disabled={disabled} />;
+}
 
 const Login = () => {
   const navigate = useNavigate();
@@ -315,7 +343,7 @@ const Login = () => {
               </AuthButton>
             </form>
           ) : (
-            <PhoneAuthSection onVerified={handlePhoneVerified} disabled={loading || !!socialLoading} />
+            <PhoneLogin onVerified={handlePhoneVerified} disabled={loading || !!socialLoading} />
           )}
         </div>
 

@@ -1,697 +1,436 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { getIceServers, fetchTurnCredentials, getMediaConstraints, CONNECTION_TIMEOUT } from '@/config/webrtcConfig';
-import { 
-  getAutoPerformanceMode, 
-  PERFORMANCE_MODES, 
-  applyBitrateConstraints,
-  cleanupStream,
-  throttle
-} from '@/config/performanceConfig';
+﻿import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { getIceServers, fetchTurnCredentials, getMediaConstraints, CONNECTION_TIMEOUT } from '../config/webrtcConfig';
+import { getAutoPerformanceMode, PERFORMANCE_MODES, applyBitrateConstraints, cleanupStream } from '../config/performanceConfig';
 
-/**
- * Simplified WebRTC Hook - Direct Camera Stream
- * 
- * Features:
- * - Direct camera stream (no filter processing)
- * - Auto performance mode detection
- * - Bitrate control based on device capabilities
- * - Memory leak prevention
- */
+function resetVideo(video) {
+  if (video?.srcObject) {
+    video.pause();
+    video.srcObject = null;
+    video.load();
+  }
+}
+
 export const useWebRTC = (socket, sessionId, partnerId, autoStart = true, contextType = 'match', mediaMode = 'audio-video') => {
-  // Performance mode state
-  const [performanceMode, setPerformanceMode] = useState(() => getAutoPerformanceMode());
+  const [performanceMode, setPerformanceMode] = useState(getAutoPerformanceMode);
   const performanceModeRef = useRef(performanceMode);
-  
-  // State
   const [localStream, setLocalStream] = useState(null);
   const [remoteStream, setRemoteStream] = useState(null);
   const [isVideoEnabled, setIsVideoEnabled] = useState(true);
   const [isAudioEnabled, setIsAudioEnabled] = useState(true);
   const [connectionState, setConnectionState] = useState('disconnected');
   const [error, setError] = useState(null);
-  
-  // Refs
-  const peerConnection = useRef(null);
   const localVideoRef = useRef(null);
   const remoteVideoRef = useRef(null);
-  
-  // WebRTC negotiation state
-  const makingOffer = useRef(false);
-  const ignoreOffer = useRef(false);
-  const isSettingRemoteAnswerPending = useRef(false);
-  const pendingCandidates = useRef([]);
-  const autoStarted = useRef(false);
-  const currentSessionId = useRef(null);
-  const connectionTimeout = useRef(null);
-  
-  // Track mount state for cleanup
-  const mountedRef = useRef(true);
-  const socketIdRef = useRef(null);
-  const localStreamRef = useRef(null);
 
-  // Get current performance settings
-  const perfSettings = useMemo(() => {
-    return PERFORMANCE_MODES[performanceMode] || PERFORMANCE_MODES.balanced;
-  }, [performanceMode]);
+  const scope = useMemo(
+    () => ({ socket, sessionId, partnerId, contextType, mediaMode }),
+    [socket, sessionId, partnerId, contextType, mediaMode]
+  );
+  const currentScope = useRef(null);
+  const blockedScope = useRef(null);
+  const activeCall = useRef(null);
 
-  // Update performance mode ref
+  const perfSettings = PERFORMANCE_MODES[performanceMode] || PERFORMANCE_MODES.balanced;
   useEffect(() => {
     performanceModeRef.current = performanceMode;
   }, [performanceMode]);
 
-  // Pre-fetch TURN credentials on mount so they're ready before the peer connection is created
-  useEffect(() => {
-    fetchTurnCredentials();
+  // Each call object is a generation. Async continuations only own the resources
+  // on their original object, and must check it before touching the UI or socket.
+  const isCurrent = useCallback((call) => (
+    Boolean(call && activeCall.current === call && currentScope.current === call.scope && call.scope.socket.connected)
+  ), []);
+  const ownsPeer = useCallback((call, pc) => isCurrent(call) && call.peer === pc, [isCurrent]);
+
+  const resetCallState = useCallback(() => {
+    setLocalStream(null);
+    setRemoteStream(null);
+    setIsVideoEnabled(true);
+    setIsAudioEnabled(true);
+    setConnectionState('disconnected');
+    setError(null);
   }, []);
 
-  // Determine if this peer is "polite" (receiver) or "impolite" (offerer)
-  const isPolite = useCallback(() => {
-    if (!partnerId || !socket?.id) return true;
-    return partnerId < (socket.id || '');
-  }, [partnerId, socket?.id]);
+  const disposeCall = useCallback(({ block = true, reset = true } = {}) => {
+    if (block) blockedScope.current = currentScope.current;
+    const call = activeCall.current;
+    // Invalidate before closing anything, including callbacks already queued.
+    activeCall.current = null;
+    if (call) {
+      clearTimeout(call.timeout);
+      cleanupStream(call.stream);
+      call.remoteTracks.forEach((track) => track.stop());
+      resetVideo(localVideoRef.current);
+      resetVideo(remoteVideoRef.current);
 
-  // Clean up peer connection
-  const cleanupPeerConnection = useCallback(() => {
-    if (connectionTimeout.current) {
-      clearTimeout(connectionTimeout.current);
-      connectionTimeout.current = null;
+      if (call.peer) {
+        call.peer.ontrack = null;
+        call.peer.onicecandidate = null;
+        call.peer.oniceconnectionstatechange = null;
+        call.peer.onnegotiationneeded = null;
+        call.peer.close();
+      }
     }
-    
-    if (peerConnection.current) {
-      peerConnection.current.ontrack = null;
-      peerConnection.current.onicecandidate = null;
-      peerConnection.current.oniceconnectionstatechange = null;
-      peerConnection.current.onnegotiationneeded = null;
-      peerConnection.current.close();
-      peerConnection.current = null;
-    }
-    
-    makingOffer.current = false;
-    ignoreOffer.current = false;
-    isSettingRemoteAnswerPending.current = false;
-    pendingCandidates.current = [];
-    
-    if (mountedRef.current) {
-      setConnectionState('disconnected');
-      setRemoteStream(null);
-    }
-  }, []);
+    if (reset) resetCallState();
+  }, [resetCallState]);
 
-  // Initialize peer connection with proper event handlers
-  const createPeerConnection = useCallback(() => {
-    cleanupPeerConnection();
+  useLayoutEffect(() => {
+    currentScope.current = scope;
+    blockedScope.current = null;
+    resetCallState();
+    return () => {
+      currentScope.current = null;
+      disposeCall({ block: false, reset: false });
+    };
+  }, [scope, disposeCall, resetCallState]);
 
+  const getCall = useCallback((explicitStart = false) => {
+    if (currentScope.current !== scope || !socket?.connected || !sessionId) return null;
+    if (blockedScope.current === scope && !explicitStart) return null;
+    if (!activeCall.current) {
+      blockedScope.current = null;
+      activeCall.current = { scope, candidates: [], makingOffer: false, remoteTracks: new Set() };
+    }
+    return activeCall.current;
+  }, [scope, socket, sessionId]);
+
+  const getLocalStream = useCallback(async (call) => {
+    if (!isCurrent(call)) return null;
+    if (call.stream) return call.stream;
+    if (call.cameraRequest) return call.cameraRequest;
+    const settings = PERFORMANCE_MODES[performanceModeRef.current] || PERFORMANCE_MODES.balanced;
+    const constraints = getMediaConstraints(settings);
+    if (call.scope.mediaMode === 'audio-only') constraints.video = false;
+
+    call.cameraRequest = (async () => {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        if (!isCurrent(call)) {
+          cleanupStream(stream);
+          return null;
+        }
+        call.stream = stream;
+        setLocalStream(stream);
+        const video = localVideoRef.current;
+        if (video) {
+          video.srcObject = stream;
+          video.play().catch((err) => {
+            if (isCurrent(call)) console.warn('[WebRTC] Local video play warning:', err);
+          });
+        }
+        return stream;
+      } catch (err) {
+        if (!isCurrent(call)) return null;
+        setError('Camera access failed');
+        throw err;
+      }
+    })();
+
+    try {
+      return await call.cameraRequest;
+    } finally {
+      call.cameraRequest = null;
+    }
+  }, [isCurrent]);
+
+  const createPeerConnection = useCallback((call, stream) => {
+    const { socket: callSocket, sessionId: callSessionId, contextType: callContext } = call.scope;
     const pc = new RTCPeerConnection(getIceServers());
+    call.peer = pc;
+    const failPeer = (message) => {
+      if (!ownsPeer(call, pc)) return;
+      disposeCall();
+      setError(message);
+      setConnectionState('failed');
+    };
 
-    // Handle ICE candidates
-    pc.onicecandidate = (event) => {
-      if (event.candidate && socket && sessionId) {
-        socket.emit('webrtc_ice_candidate', {
-          candidate: event.candidate,
-          session_id: sessionId,
-          context_type: contextType
+    pc.onicecandidate = ({ candidate }) => {
+      if (candidate && ownsPeer(call, pc)) {
+        callSocket.emit('webrtc_ice_candidate', { candidate, session_id: callSessionId, context_type: callContext });
+      }
+    };
+    pc.ontrack = ({ track, streams }) => {
+      if (!ownsPeer(call, pc)) {
+        if (track.readyState !== 'ended') track.stop();
+        return;
+      }
+      call.remoteTracks.add(track);
+      const remote = streams?.[0];
+      if (!remote) return;
+      setRemoteStream(remote);
+      const video = remoteVideoRef.current;
+      if (video) {
+        if (video.srcObject !== remote) video.srcObject = remote;
+        video.play().catch((err) => {
+          if (ownsPeer(call, pc)) console.warn('[WebRTC] Remote video play warning:', err);
         });
       }
     };
-
-    // Handle remote tracks
-    pc.ontrack = (event) => {
-      console.log('[WebRTC] Remote track received:', event.track.kind);
-      if (event.streams && event.streams[0]) {
-        const remoteStr = event.streams[0];
-        
-        if (mountedRef.current) {
-          setRemoteStream(remoteStr);
-        }
-        
-        if (remoteVideoRef.current) {
-          // Clear any stale srcObject first
-          if (remoteVideoRef.current.srcObject !== remoteStr) {
-            remoteVideoRef.current.srcObject = remoteStr;
-          }
-          
-          // Force play - critical for avoiding black screens
-          remoteVideoRef.current.play().catch(e => {
-            console.warn('[WebRTC] Remote video play warning:', e);
-          });
-        }
-      }
-    };
-
-    // Handle connection state changes
     pc.oniceconnectionstatechange = () => {
-      if (!mountedRef.current) return;
-      
+      if (!ownsPeer(call, pc)) return;
       const state = pc.iceConnectionState;
-      console.log('[WebRTC] ICE connection state:', state);
-      
       if (state === 'connected' || state === 'completed') {
+        clearTimeout(call.timeout);
         setConnectionState('connected');
         setError(null);
-        if (connectionTimeout.current) {
-          clearTimeout(connectionTimeout.current);
-          connectionTimeout.current = null;
-        }
-        
-        // Ensure videos are playing after connection
-        if (localVideoRef.current && localVideoRef.current.srcObject) {
-          localVideoRef.current.play().catch(() => {});
-        }
-        if (remoteVideoRef.current && remoteVideoRef.current.srcObject) {
-          remoteVideoRef.current.play().catch(() => {});
-        }
+        [localVideoRef.current, remoteVideoRef.current].forEach((video) => {
+          if (video?.srcObject) video.play().catch(() => {});
+        });
       } else if (state === 'failed') {
-        console.error('[WebRTC] Connection failed');
-        setConnectionState('failed');
-        setError('Connection failed');
+        failPeer('Connection failed');
       } else if (state === 'disconnected') {
-        console.warn('[WebRTC] Connection disconnected, may recover');
         setConnectionState('reconnecting');
       } else if (state === 'checking') {
         setConnectionState('connecting');
       }
     };
 
-    // Handle negotiation needed
     pc.onnegotiationneeded = async () => {
-      if (makingOffer.current) return;
-      
+      if (!ownsPeer(call, pc) || call.makingOffer) return;
+      call.makingOffer = true;
       try {
-        makingOffer.current = true;
-        const offer = await pc.createOffer({
-          offerToReceiveAudio: true,
-          offerToReceiveVideo: true
-        });
-        
-        if (pc.signalingState !== 'stable') {
-          return;
-        }
-        
+        const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
+        if (!ownsPeer(call, pc) || pc.signalingState !== 'stable') return;
         await pc.setLocalDescription(offer);
-        
-        if (socket && sessionId) {
-          socket.emit('webrtc_offer', {
-            offer: pc.localDescription,
-            session_id: sessionId,
-            context_type: contextType
+        if (ownsPeer(call, pc)) {
+          callSocket.emit('webrtc_offer', {
+            offer: pc.localDescription, session_id: callSessionId, context_type: callContext,
           });
         }
       } catch (err) {
-        console.error('Negotiation error:', err);
+        if (ownsPeer(call, pc)) console.error('Negotiation error:', err);
       } finally {
-        makingOffer.current = false;
+        call.makingOffer = false;
       }
     };
 
-    peerConnection.current = pc;
+    stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+    call.timeout = setTimeout(() => {
+      if (!['connected', 'completed'].includes(pc.iceConnectionState)) {
+        failPeer('Connection timed out');
+      }
+    }, CONNECTION_TIMEOUT);
     return pc;
-  }, [socket, sessionId, contextType, cleanupPeerConnection]);
+  }, [disposeCall, ownsPeer]);
 
-  // Get camera stream - direct, no filter processing
-  const getLocalStream = useCallback(async () => {
-    // IMPORTANT: Clean up any existing stream first
-    if (localStreamRef.current) {
-      console.log('[WebRTC] Cleaning up existing local stream before getting new one');
-      cleanupStream(localStreamRef.current);
-      localStreamRef.current = null;
-      
-      // Clear video element
-      if (localVideoRef.current) {
-        localVideoRef.current.srcObject = null;
+  const preparePeer = useCallback(async (call) => {
+    if (!isCurrent(call)) return null;
+    if (call.setup) return call.setup;
+    if (call.peer) return call.peer;
+
+    call.setup = (async () => {
+      const [stream] = await Promise.all([getLocalStream(call), fetchTurnCredentials()]);
+      if (!stream || !isCurrent(call)) return null;
+
+      // A camera restart while TURN was pending may have replaced the first stream.
+      while (isCurrent(call)) {
+        const currentStream = await getLocalStream(call);
+        if (!currentStream || !isCurrent(call)) return null;
+        if (currentStream === call.stream) return createPeerConnection(call, currentStream);
       }
-      
-      if (mountedRef.current) {
-        setLocalStream(null);
-      }
-    }
-    
+      return null;
+    })();
+
     try {
-      const mode = performanceModeRef.current;
-      const settings = PERFORMANCE_MODES[mode] || PERFORMANCE_MODES.balanced;
-      const constraints = getMediaConstraints(settings);
-      if (mediaMode === 'audio-only') {
-        constraints.video = false;
-      }
-      
-      console.log('[WebRTC] Requesting camera with constraints:', constraints);
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
-      console.log('[WebRTC] Got camera stream:', stream.id);
-      
-      // Store ref for cleanup
-      localStreamRef.current = stream;
-      
-      if (mountedRef.current) {
-        setLocalStream(stream);
-      }
-      
-      // Set local video and ensure it plays
-      if (localVideoRef.current) {
-        localVideoRef.current.srcObject = stream;
-        // Force play - important for some browsers
-        try {
-          await localVideoRef.current.play();
-        } catch (playError) {
-          console.warn('[WebRTC] Local video play warning:', playError);
-        }
-      }
-      
-      return stream;
-    } catch (err) {
-      console.error('[WebRTC] Camera error:', err);
-      setError('Camera access failed');
-      throw err;
+      return await call.setup;
+    } finally {
+      call.setup = null;
     }
-  }, [mediaMode]);
+  }, [createPeerConnection, getLocalStream, isCurrent]);
 
-  // Start the call
   const startCall = useCallback(async () => {
-    if (!socket || !sessionId) {
-      console.warn('[WebRTC] Cannot start call: missing socket or sessionId');
-      return;
-    }
-
-    console.log('[WebRTC] Starting call for session:', sessionId);
+    const call = getCall(true);
+    if (!call || call.started) return;
+    call.started = true;
+    setConnectionState('connecting');
+    setError(null);
 
     try {
-      setConnectionState('connecting');
-      setError(null);
-
-      // Get camera stream (this also cleans up any existing stream)
-      const stream = await getLocalStream();
-      
-      if (!stream) {
-        throw new Error('Failed to get camera stream');
-      }
-      
-      // Ensure TURN credentials are ready before creating the peer connection
-      // (critical for mobile/cellular networks behind carrier-grade NAT, where STUN alone fails)
-      await fetchTurnCredentials();
-      
-      // Create peer connection
-      const pc = createPeerConnection();
-      
-      if (!pc) {
-        throw new Error('Failed to create peer connection');
-      }
-      
-      // Add tracks to peer connection
-      stream.getTracks().forEach(track => {
-        console.log('[WebRTC] Adding track to PC:', track.kind);
-        pc.addTrack(track, stream);
-      });
-
-      // Apply bitrate constraints
+      const pc = await preparePeer(call);
+      if (!pc || !ownsPeer(call, pc)) return;
       const settings = PERFORMANCE_MODES[performanceModeRef.current] || PERFORMANCE_MODES.balanced;
       await applyBitrateConstraints(pc, settings.bitrate);
-
-      // Set connection timeout
-      if (connectionTimeout.current) {
-        clearTimeout(connectionTimeout.current);
-      }
-      
-      connectionTimeout.current = setTimeout(() => {
-        if (mountedRef.current) {
-          const currentState = peerConnection.current?.iceConnectionState;
-          if (currentState !== 'connected' && currentState !== 'completed') {
-            console.warn('[WebRTC] Connection timeout, state:', currentState);
-            setError('Connection timeout - trying to reconnect');
-            setConnectionState('failed');
-          }
-        }
-      }, CONNECTION_TIMEOUT);
-
-      console.log('[WebRTC] Call started successfully');
     } catch (err) {
-      console.error('[WebRTC] Start call error:', err);
+      if (!isCurrent(call)) return;
+      disposeCall();
       setError(err.message || 'Failed to start call');
       setConnectionState('failed');
     }
-  }, [socket, sessionId, getLocalStream, createPeerConnection]);
+  }, [disposeCall, getCall, isCurrent, ownsPeer, preparePeer]);
 
-  // Handle incoming offer
+  const addPendingCandidates = useCallback(async (call, pc) => {
+    for (const candidate of call.candidates.splice(0)) {
+      if (!ownsPeer(call, pc)) return;
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch {
+        // Candidates can become invalid during negotiation rollback.
+      }
+    }
+  }, [ownsPeer]);
+
   const handleOffer = useCallback(async (offer) => {
-    console.log('[WebRTC] Received offer');
-    
-    if (!peerConnection.current) {
-      console.log('[WebRTC] No peer connection, creating one');
-      // Ensure TURN credentials are ready before creating the peer connection
-      await fetchTurnCredentials();
-      const pc = createPeerConnection();
-      
-      // Get local stream if not already present
-      if (!localStreamRef.current) {
-        console.log('[WebRTC] No local stream, getting one');
-        const stream = await getLocalStream();
-        stream.getTracks().forEach(track => {
-          pc.addTrack(track, stream);
-        });
-      } else {
-        // Add existing stream tracks to new PC
-        localStreamRef.current.getTracks().forEach(track => {
-          pc.addTrack(track, localStreamRef.current);
-        });
-      }
-    }
+    const call = getCall();
+    if (!call) return;
 
-    const pc = peerConnection.current;
-    if (!pc) {
-      console.error('[WebRTC] Still no peer connection after creation');
-      return;
-    }
-
+    let pc;
     try {
-      // Standard MDN "Perfect Negotiation" collision detection
-      // Collision = we're making an offer OR we already have a local offer pending
-      const offerCollision = makingOffer.current || pc.signalingState !== 'stable';
+      pc = await preparePeer(call);
+      if (!pc || !ownsPeer(call, pc)) return;
 
-      // Impolite peer ignores incoming offers during collision (its own offer takes priority)
-      // Polite peer always processes incoming offers (rolls back its own if needed)
-      ignoreOffer.current = !isPolite() && offerCollision;
-      
-      if (ignoreOffer.current) {
-        console.log('[WebRTC] Ignoring offer (impolite peer, collision detected)');
-        return;
-      }
+      // Preserve the existing polite/impolite negotiation roles.
+      const polite = !partnerId || !socket.id || partnerId < socket.id;
+      const offerCollision = call.makingOffer || pc.signalingState !== 'stable';
+      if (!polite && offerCollision) return;
 
-      // If polite peer in collision, setRemoteDescription auto-rolls back our pending offer
-      isSettingRemoteAnswerPending.current = true;
-      
-      // For polite peer in 'have-local-offer' state, this triggers implicit rollback
       await pc.setRemoteDescription(new RTCSessionDescription(offer));
-      isSettingRemoteAnswerPending.current = false;
-
-      // Process any ICE candidates that arrived before remote description was set
-      for (const candidate of pendingCandidates.current) {
-        try {
-          await pc.addIceCandidate(new RTCIceCandidate(candidate));
-        } catch (e) {
-          // Ignore - candidate may not match current session
-        }
-      }
-      pendingCandidates.current = [];
-
+      if (!ownsPeer(call, pc)) return;
+      await addPendingCandidates(call, pc);
+      if (!ownsPeer(call, pc)) return;
       const answer = await pc.createAnswer();
+      if (!ownsPeer(call, pc)) return;
       await pc.setLocalDescription(answer);
-
-      if (socket && sessionId) {
-        socket.emit('webrtc_answer', {
-          answer: pc.localDescription,
-          session_id: sessionId,
-          context_type: contextType
-        });
-        console.log('[WebRTC] Sent answer (polite peer processed offer)');
+      if (ownsPeer(call, pc)) {
+        socket.emit('webrtc_answer', { answer: pc.localDescription, session_id: sessionId, context_type: contextType });
       }
     } catch (err) {
+      if (!isCurrent(call)) return;
+      if (!pc) {
+        disposeCall();
+        setError(err.message || 'Failed to start call');
+        setConnectionState('failed');
+      }
       console.error('[WebRTC] Handle offer error:', err);
     }
-  }, [socket, sessionId, contextType, isPolite, createPeerConnection, getLocalStream]);
+  }, [addPendingCandidates, contextType, disposeCall, getCall, isCurrent, ownsPeer, partnerId, preparePeer, sessionId, socket]);
 
-  // Handle incoming answer
   const handleAnswer = useCallback(async (answer) => {
-    const pc = peerConnection.current;
-    if (!pc) return;
-
+    const call = activeCall.current;
+    const pc = call?.peer;
+    if (!pc || !ownsPeer(call, pc) || pc.signalingState === 'stable') return;
     try {
-      if (pc.signalingState === 'stable') {
-        return;
-      }
-
-      isSettingRemoteAnswerPending.current = true;
       await pc.setRemoteDescription(new RTCSessionDescription(answer));
-      isSettingRemoteAnswerPending.current = false;
-
-      // Process pending ICE candidates
-      for (const candidate of pendingCandidates.current) {
-        try {
-          await pc.addIceCandidate(new RTCIceCandidate(candidate));
-        } catch (e) {
-          // Ignore
-        }
-      }
-      pendingCandidates.current = [];
+      if (ownsPeer(call, pc)) await addPendingCandidates(call, pc);
     } catch (err) {
-      console.error('Handle answer error:', err);
+      if (ownsPeer(call, pc)) console.error('Handle answer error:', err);
     }
-  }, []);
+  }, [addPendingCandidates, ownsPeer]);
 
-  // Handle incoming ICE candidate
   const handleIceCandidate = useCallback(async (candidate) => {
-    const pc = peerConnection.current;
-    
-    if (!pc || !pc.remoteDescription) {
-      pendingCandidates.current.push(candidate);
+    const call = getCall();
+    if (!call) return;
+    const pc = call.peer;
+    if (!pc?.remoteDescription) {
+      call.candidates.push(candidate);
       return;
     }
-
     try {
       await pc.addIceCandidate(new RTCIceCandidate(candidate));
-    } catch (err) {
-      // Silently ignore
+    } catch {
+      // The remote description might have changed during negotiation.
     }
-  }, []);
+  }, [getCall]);
 
-  // Toggle video
   const toggleVideo = useCallback(() => {
-    const stream = localStreamRef.current;
-    if (stream) {
-      stream.getVideoTracks().forEach(track => {
-        track.enabled = !track.enabled;
-      });
-      setIsVideoEnabled(prev => !prev);
-    }
+    const stream = activeCall.current?.stream;
+    if (!stream) return;
+    stream.getVideoTracks().forEach((track) => { track.enabled = !track.enabled; });
+    setIsVideoEnabled((previous) => !previous);
   }, []);
 
-  // Toggle audio
   const toggleAudio = useCallback(() => {
-    const stream = localStreamRef.current;
-    if (stream) {
-      stream.getAudioTracks().forEach(track => {
-        track.enabled = !track.enabled;
-      });
-      setIsAudioEnabled(prev => !prev);
-    }
+    const stream = activeCall.current?.stream;
+    if (!stream) return;
+    stream.getAudioTracks().forEach((track) => { track.enabled = !track.enabled; });
+    setIsAudioEnabled((previous) => !previous);
   }, []);
 
-  const performCallCleanup = useCallback(() => {
-    console.log('[WebRTC] endCall - Starting cleanup');
-    
-    // 1. Stop local stream tracks FIRST
-    if (localStreamRef.current) {
-      console.log('[WebRTC] Stopping local stream:', localStreamRef.current.id);
-      localStreamRef.current.getTracks().forEach(track => {
-        console.log('[WebRTC] Stopping track:', track.kind, track.id);
-        track.stop();
-        track.enabled = false;
-      });
-      localStreamRef.current = null;
-    }
-    
-    // 2. Clear video elements BEFORE cleaning peer connection
-    if (localVideoRef.current) {
-      localVideoRef.current.pause();
-      localVideoRef.current.srcObject = null;
-      localVideoRef.current.load(); // Reset video element
-    }
-    if (remoteVideoRef.current) {
-      remoteVideoRef.current.pause();
-      remoteVideoRef.current.srcObject = null;
-      remoteVideoRef.current.load(); // Reset video element
-    }
-    
-    // 3. Clean peer connection
-    cleanupPeerConnection();
-    
-    // 4. Reset state
-    if (mountedRef.current) {
-      setLocalStream(null);
-      setRemoteStream(null);
-      setIsVideoEnabled(true);
-      setIsAudioEnabled(true);
-      setError(null);
-    }
-    
-    // 5. Reset auto-start flag
-    autoStarted.current = false;
-    
-    console.log('[WebRTC] endCall - Cleanup complete');
-  }, [cleanupPeerConnection]);
-
-  // End call - THOROUGH CLEANUP
-  const endCall = useCallback((options = {}) => {
-    const { notifyPeer = false } = options;
-
-    performCallCleanup();
-
-    if (notifyPeer && socket && sessionId) {
+  const endCall = useCallback(({ notifyPeer = false } = {}) => {
+    if (currentScope.current !== scope) return;
+    const alreadyEnded = blockedScope.current === scope;
+    disposeCall();
+    if (notifyPeer && !alreadyEnded && socket && sessionId) {
       socket.emit('webrtc_end_call', { session_id: sessionId, context_type: contextType });
     }
-  }, [performCallCleanup, socket, sessionId, contextType]);
+  }, [contextType, disposeCall, scope, sessionId, socket]);
 
-  // Restart camera - useful for recovery from black screen
   const restartCamera = useCallback(async () => {
-    console.log('[WebRTC] Restarting camera...');
-    
-    // Clean up existing stream
-    if (localStreamRef.current) {
-      localStreamRef.current.getTracks().forEach(track => {
-        track.stop();
-        track.enabled = false;
-      });
-      localStreamRef.current = null;
-    }
-    
-    if (localVideoRef.current) {
-      localVideoRef.current.srcObject = null;
-    }
-    
-    setLocalStream(null);
-    
-    // Get new stream
-    try {
-      const stream = await getLocalStream();
-      
-      // If we have an active peer connection, replace the tracks
-      if (peerConnection.current && stream) {
-        const senders = peerConnection.current.getSenders();
-        for (const sender of senders) {
-          if (sender.track?.kind === 'video') {
-            const newVideoTrack = stream.getVideoTracks()[0];
-            if (newVideoTrack) {
-              await sender.replaceTrack(newVideoTrack);
-              console.log('[WebRTC] Replaced video track');
-            }
-          } else if (sender.track?.kind === 'audio') {
-            const newAudioTrack = stream.getAudioTracks()[0];
-            if (newAudioTrack) {
-              await sender.replaceTrack(newAudioTrack);
-              console.log('[WebRTC] Replaced audio track');
-            }
-          }
+    const call = getCall();
+    if (!call) return false;
+    if (call.restart) return call.restart;
+
+    call.restart = (async () => {
+      cleanupStream(call.stream);
+      call.stream = null;
+      resetVideo(localVideoRef.current);
+      setLocalStream(null);
+      try {
+        const stream = await getLocalStream(call);
+        if (!stream || !isCurrent(call)) return false;
+
+        const pc = call.peer;
+        for (const sender of pc?.getSenders() || []) {
+          if (!ownsPeer(call, pc)) return false;
+          const replacement = stream.getTracks().find((track) => track.kind === sender.track?.kind);
+          if (replacement) await sender.replaceTrack(replacement);
         }
+        return isCurrent(call);
+      } catch (err) {
+        if (isCurrent(call)) setError('Failed to restart camera');
+        return false;
       }
-      
-      console.log('[WebRTC] Camera restarted successfully');
-      return true;
-    } catch (err) {
-      console.error('[WebRTC] Failed to restart camera:', err);
-      setError('Failed to restart camera');
-      return false;
+    })();
+
+    try {
+      return await call.restart;
+    } finally {
+      call.restart = null;
     }
-  }, [getLocalStream]);
+  }, [getCall, getLocalStream, isCurrent, ownsPeer]);
 
-  // Socket event listeners
   useEffect(() => {
-    if (!socket) return;
-    
-    if (socketIdRef.current === socket.id) return;
-    socketIdRef.current = socket.id;
-
-    const onOffer = (data) => handleOffer(data.offer);
-    const onAnswer = (data) => handleAnswer(data.answer);
-    const onIceCandidate = (data) => handleIceCandidate(data.candidate);
-    const onEndCall = () => performCallCleanup();
+    if (!socket) return undefined;
+    const forThisCall = (data) => (
+      currentScope.current === scope && sessionId && partnerId
+      && (!data?.from_user || data.from_user === partnerId)
+      && (!data?.session_id || data.session_id === sessionId)
+      && (!data?.context_type || data.context_type === contextType)
+    );
+    const onOffer = (data) => { if (forThisCall(data)) return handleOffer(data.offer); };
+    const onAnswer = (data) => { if (forThisCall(data)) return handleAnswer(data.answer); };
+    const onIce = (data) => { if (forThisCall(data)) return handleIceCandidate(data.candidate); };
+    const onEnd = (data) => { if (forThisCall(data)) disposeCall(); };
+    const onDisconnect = () => {
+      if (currentScope.current === scope) disposeCall({ block: false });
+    };
 
     socket.on('webrtc_offer', onOffer);
     socket.on('webrtc_answer', onAnswer);
-    socket.on('webrtc_ice_candidate', onIceCandidate);
-    socket.on('webrtc_end_call', onEndCall);
-
+    socket.on('webrtc_ice_candidate', onIce);
+    socket.on('webrtc_end_call', onEnd);
+    socket.on('disconnect', onDisconnect);
     return () => {
       socket.off('webrtc_offer', onOffer);
       socket.off('webrtc_answer', onAnswer);
-      socket.off('webrtc_ice_candidate', onIceCandidate);
-      socket.off('webrtc_end_call', onEndCall);
-      socketIdRef.current = null;
+      socket.off('webrtc_ice_candidate', onIce);
+      socket.off('webrtc_end_call', onEnd);
+      socket.off('disconnect', onDisconnect);
     };
-  }, [socket, handleOffer, handleAnswer, handleIceCandidate, performCallCleanup]);
+  }, [contextType, disposeCall, handleAnswer, handleIceCandidate, handleOffer, partnerId, scope, sessionId, socket]);
 
-  // Auto-start call when sessionId changes
+  const connected = socket?.connected;
   useEffect(() => {
-    if (!autoStart || !socket?.connected) return;
-    
-    // No session - cleanup and wait
-    if (!sessionId) {
-      if (peerConnection.current || localStreamRef.current) {
-        console.log('[WebRTC] No sessionId, cleaning up');
-        performCallCleanup();
-      }
-      currentSessionId.current = null;
-      return;
-    }
-    
-    // Detect session change - means we matched with someone new (after skip)
-    if (sessionId !== currentSessionId.current) {
-      console.log('[WebRTC] Session changed:', currentSessionId.current, '->', sessionId);
-      
-      // Clean up previous call FIRST
-      if (currentSessionId.current) {
-        console.log('[WebRTC] Cleaning up previous session');
-        // Synchronous cleanup
-        if (localStreamRef.current) {
-          localStreamRef.current.getTracks().forEach(track => {
-            track.stop();
-            track.enabled = false;
-          });
-          localStreamRef.current = null;
-        }
-        if (localVideoRef.current) {
-          localVideoRef.current.srcObject = null;
-        }
-        if (remoteVideoRef.current) {
-          remoteVideoRef.current.srcObject = null;
-        }
-        cleanupPeerConnection();
-        setLocalStream(null);
-        setRemoteStream(null);
-      }
-      
-      currentSessionId.current = sessionId;
-      autoStarted.current = false;
-    }
-    
-    // Start call if we have a partner and haven't started yet
-    if (!autoStarted.current && partnerId) {
-      autoStarted.current = true;
-      console.log('[WebRTC] Auto-starting call for session:', sessionId);
-      
-      // Small delay to ensure cleanup completed and socket is ready
-      const timer = setTimeout(() => {
-        if (mountedRef.current && sessionId === currentSessionId.current) {
-          startCall();
-        }
-      }, 300);
-      
-      return () => clearTimeout(timer);
-    }
-  }, [autoStart, sessionId, partnerId, socket?.connected, startCall, performCallCleanup, cleanupPeerConnection]);
-
-  // Cleanup on unmount
-  useEffect(() => {
-    mountedRef.current = true;
-    
-    return () => {
-      mountedRef.current = false;
-      performCallCleanup();
-    };
-  }, [performCallCleanup]);
+    if (!autoStart || !connected || !sessionId || !partnerId) return undefined;
+    const timer = setTimeout(() => {
+      if (currentScope.current === scope && blockedScope.current !== scope && socket.connected) startCall();
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [autoStart, connected, partnerId, scope, sessionId, socket, startCall]);
 
   return {
-    localVideoRef,
-    remoteVideoRef,
-    localStream,
-    remoteStream,
-    isVideoEnabled,
-    isAudioEnabled,
-    connectionState,
-    error,
-    startCall,
-    endCall,
-    restartCamera,
-    toggleVideo,
-    toggleAudio,
-    performanceMode,
-    setPerformanceMode,
-    perfSettings
+    localVideoRef, remoteVideoRef, localStream, remoteStream, isVideoEnabled, isAudioEnabled,
+    connectionState, error, startCall, endCall, restartCamera, toggleVideo, toggleAudio,
+    performanceMode, setPerformanceMode, perfSettings,
   };
 };
 

@@ -1,6 +1,12 @@
+import asyncio
+from threading import Event
+
+from anyio import CapacityLimiter, to_thread
 from fastapi import APIRouter, HTTPException, status, Depends, Request
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, EmailStr
-from services.auth_service import AuthService
+from pymongo.errors import PyMongoError
+from services.auth_service import AuthService, new_revocation_cutoff
 from services.db_service import get_users_collection, get_guests_collection
 from services.country_service import CountryService
 from models.user import User, UserResponse
@@ -56,6 +62,33 @@ class SignupRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
+
+
+_member_login_verification_limiter = CapacityLimiter(1)
+
+
+def _observe_cancelled_verification(task):
+    if not task.cancelled() and task.exception() is not None:
+        logger.warning("Password verification failed after a member login was cancelled")
+
+
+async def _verify_member_password(password: str, password_hash: str) -> bool:
+    cancelled = Event()
+
+    def verify():
+        return not cancelled.is_set() and AuthService.verify_password(password, password_hash)
+
+    # Keep the limiter token with the worker task when asyncio cancels the request.
+    verification = asyncio.create_task(to_thread.run_sync(
+        verify, limiter=_member_login_verification_limiter
+    ))
+    try:
+        return await asyncio.shield(verification)
+    except asyncio.CancelledError:
+        cancelled.set()
+        verification.add_done_callback(_observe_cancelled_verification)
+        raise
+
 
 class GuestRequest(BaseModel):
     gender: str
@@ -144,7 +177,7 @@ async def signup(data: SignupRequest, request: Request):
         forwarded_for = request.headers.get('X-Forwarded-For')
         if forwarded_for:
             client_ip = forwarded_for.split(',')[0].strip()
-        country_info = CountryService.get_country_from_ip(client_ip, data.browser_locale)
+        country_info = await CountryService.get_country_from_ip_async(client_ip, data.browser_locale)
     
     # Create user
     user_id = str(uuid.uuid4())
@@ -206,21 +239,13 @@ async def signup(data: SignupRequest, request: Request):
 
     # Send email verification code (best-effort - must never block signup)
     try:
-        raw_code, code_hash = _generate_code_pair()
-        expires_at = int(
-            (datetime.now(timezone.utc) + timedelta(minutes=EMAIL_VERIFICATION_CODE_TTL_MINUTES)).timestamp()
+        raw_code = await _issue_challenge(
+            users, user_dict, "email_verification", EMAIL_VERIFICATION_CODE_TTL_MINUTES,
         )
-        await users.update_one(
-            {"user_id": user_id},
-            {"$set": {
-                "email_verification_code_hash": code_hash,
-                "email_verification_expires_at": expires_at,
-                "email_verification_attempts": 0
-            }}
-        )
-        await send_verification_email(data.email, raw_code)
-    except Exception as e:
-        logger.warning(f"Failed to send verification email to {data.email}: {e}")
+        if raw_code is not None:
+            await send_verification_email(data.email, raw_code)
+    except Exception:
+        logger.warning("Signup email verification failed (verification_error)")
 
     token = AuthService.create_token(user_id)
     
@@ -263,7 +288,7 @@ async def login(data: LoginRequest):
             detail="Invalid email or password"
         )
     
-    if not AuthService.verify_password(data.password, user_dict['password_hash']):
+    if not await _verify_member_password(data.password, user_dict['password_hash']):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password"
@@ -358,7 +383,7 @@ async def guest_login(data: GuestRequest, request: Request):
     if forwarded_for:
         client_ip = forwarded_for.split(',')[0].strip()
     
-    country_info = CountryService.get_country_from_ip(client_ip, data.browser_locale)
+    country_info = await CountryService.get_country_from_ip_async(client_ip, data.browser_locale)
     
     guest_id = str(uuid.uuid4())
     guest_number = random.randint(1000, 9999)
@@ -510,19 +535,76 @@ class ResetPasswordRequest(BaseModel):
     code: str
     new_password: str
 
+
+def _invalid_reset_code():
+    return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or expired code")
+
+
+def _challenge_db_error() -> PlainTextResponse:
+    logger.warning("Authentication challenge failed (database_error)")
+    return PlainTextResponse("Internal Server Error", status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+def _challenge_digest(stored_hash: str) -> str:
+    # Legacy challenges have a bare digest. New ones include an issuance identifier.
+    return stored_hash.partition(":")[0]
+
+
+async def _issue_challenge(users, user: dict, prefix: str, ttl_minutes: int) -> str | None:
+    hash_field = f"{prefix}_code_hash"
+    expiry_field = f"{prefix}_expires_at"
+    observed_hash = user.get(hash_field)
+    observed_challenge = {hash_field: observed_hash, expiry_field: user.get(expiry_field)}
+    selector = {"user_id": user['user_id']}
+    if prefix == "email_verification":
+        selector.update(observed_challenge, email_verified={"$ne": True})
+    else:
+        # Consumption may finish first. An issue request may start a fresh challenge
+        # in that case, while a newer pending challenge always wins.
+        selector["$or"] = [observed_challenge, {hash_field: None, expiry_field: None}]
+
+    for _ in range(2):
+        raw_code, digest = _generate_code_pair()
+        if observed_hash and secrets.compare_digest(digest, _challenge_digest(observed_hash)):
+            continue
+        expires_at = int((datetime.now(timezone.utc) + timedelta(minutes=ttl_minutes)).timestamp())
+        result = await users.update_one(
+            selector,
+            {"$set": {
+                hash_field: f"{digest}:{uuid.uuid4().hex}",
+                expiry_field: expires_at,
+                f"{prefix}_attempts": 0,
+            }},
+        )
+        if result.matched_count == 1:
+            return raw_code
+        break
+    return None
+
+
+def _current_challenge_filter(user: dict, prefix: str) -> dict:
+    expires_at = user[f'{prefix}_expires_at']
+    return {
+        "user_id": user['user_id'],
+        f"{prefix}_code_hash": user[f'{prefix}_code_hash'],
+        f"{prefix}_expires_at": expires_at,
+        "$or": [
+            {f"{prefix}_attempts": {"$lt": MAX_CODE_ATTEMPTS}},
+            {f"{prefix}_attempts": {"$exists": False}},
+        ],
+        # Keep the expiry second inclusive and verify the deadline at the write.
+        "$expr": {"$lt": [{"$toLong": "$$NOW"}, (expires_at + 1) * 1000]},
+    }
+
+
 async def _check_reset_code(user: dict | None, code: str) -> None:
     """Validates a password-reset code without consuming it. Raises
     HTTPException on any failure, incrementing the attempt counter on a
     wrong (but not expired/missing) code."""
-    users = get_users_collection()
-
-    def invalid_code_error():
-        return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid or expired code")
-
     now_ts = int(datetime.now(timezone.utc).timestamp())
     if (not user or not user.get('password_reset_code_hash')
             or not user.get('password_reset_expires_at') or user['password_reset_expires_at'] < now_ts):
-        raise invalid_code_error()
+        raise _invalid_reset_code()
 
     if user.get('password_reset_attempts', 0) >= MAX_CODE_ATTEMPTS:
         raise HTTPException(
@@ -531,9 +613,11 @@ async def _check_reset_code(user: dict | None, code: str) -> None:
         )
 
     code_hash = hashlib.sha256(code.encode()).hexdigest()
-    if code_hash != user['password_reset_code_hash']:
-        await users.update_one({"user_id": user['user_id']}, {"$inc": {"password_reset_attempts": 1}})
-        raise invalid_code_error()
+    if not secrets.compare_digest(code_hash, _challenge_digest(user['password_reset_code_hash'])):
+        await get_users_collection().update_one(
+            _current_challenge_filter(user, "password_reset"), {"$inc": {"password_reset_attempts": 1}},
+        )
+        raise _invalid_reset_code()
 
 @router.post("/forgot-password")
 async def forgot_password(data: ForgotPasswordRequest):
@@ -545,31 +629,20 @@ async def forgot_password(data: ForgotPasswordRequest):
     """
     users = get_users_collection()
     data.email = _normalize_email(data.email)
-    user = await users.find_one({"email": data.email}, {"_id": 0})
-
     generic_response = {
         "message": "If an account exists with this email, a reset code has been sent."
     }
 
-    if not user:
-        return generic_response
+    try:
+        user = await users.find_one({"email": data.email}, {"_id": 0})
+        if not user:
+            return generic_response
+        raw_code = await _issue_challenge(users, user, "password_reset", PASSWORD_RESET_CODE_TTL_MINUTES)
+    except PyMongoError:
+        return _challenge_db_error()
 
-    raw_code, code_hash = _generate_code_pair()
-    expires_at = int(
-        (datetime.now(timezone.utc) + timedelta(minutes=PASSWORD_RESET_CODE_TTL_MINUTES)).timestamp()
-    )
-
-    await users.update_one(
-        {"user_id": user['user_id']},
-        {"$set": {
-            "password_reset_code_hash": code_hash,
-            "password_reset_expires_at": expires_at,
-            "password_reset_attempts": 0
-        }}
-    )
-
-    await send_password_reset_email(data.email, raw_code)
-
+    if raw_code is not None:
+        await send_password_reset_email(data.email, raw_code)
     return generic_response
 
 @router.post("/verify-reset-code")
@@ -578,12 +651,21 @@ async def verify_reset_code(data: VerifyResetCodeRequest):
     frontend can move to the "enter new password" step only after the code
     has actually been confirmed correct."""
     users = get_users_collection()
-    user = await users.find_one({"email": _normalize_email(data.email)}, {"_id": 0})
-    await _check_reset_code(user, data.code)
+    try:
+        user = await users.find_one({"email": _normalize_email(data.email)}, {"_id": 0})
+        await _check_reset_code(user, data.code)
+    except PyMongoError:
+        return _challenge_db_error()
     return {"message": "Code verified"}
 
+async def revoke_connected_sockets(request: Request, user_id: str, is_guest: bool, cutoff: float):
+    revoke = getattr(request.app.state, "revoke_socket_tokens", None)
+    if revoke is not None:
+        await revoke(user_id, is_guest, cutoff)
+
+
 @router.post("/reset-password")
-async def reset_password(data: ResetPasswordRequest):
+async def reset_password(data: ResetPasswordRequest, request: Request):
     """Reset a password using a valid, unexpired reset code (max attempts enforced).
 
     Re-validates the code even if the frontend already called
@@ -594,27 +676,32 @@ async def reset_password(data: ResetPasswordRequest):
     if not is_valid:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=message)
 
-    users = get_users_collection()
-    user = await users.find_one({"email": _normalize_email(data.email)}, {"_id": 0})
-    await _check_reset_code(user, data.code)
+    try:
+        users = get_users_collection()
+        user = await users.find_one({"email": _normalize_email(data.email)}, {"_id": 0})
+        await _check_reset_code(user, data.code)
 
-    now_ts = int(datetime.now(timezone.utc).timestamp())
-    new_password_hash = AuthService.hash_password(data.new_password)
-
-    await users.update_one(
-        {"user_id": user['user_id']},
-        {
-            "$set": {
-                "password_hash": new_password_hash,
-                "token_valid_after": now_ts
+        new_password_hash = AuthService.hash_password(data.new_password)
+        cutoff = new_revocation_cutoff()
+        result = await users.update_one(
+            _current_challenge_filter(user, "password_reset"),
+            {
+                "$set": {"password_hash": new_password_hash},
+                "$max": {"token_valid_after": cutoff},
+                "$unset": {
+                    "password_reset_code_hash": "",
+                    "password_reset_expires_at": "",
+                    "password_reset_attempts": "",
+                },
             },
-            "$unset": {
-                "password_reset_code_hash": "",
-                "password_reset_expires_at": "",
-                "password_reset_attempts": ""
-            }
-        }
-    )
+        )
+    except PyMongoError:
+        logger.warning("Password reset failed (database_error)")
+        return PlainTextResponse("Internal Server Error", status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    if result.matched_count != 1:
+        raise _invalid_reset_code()
+    await revoke_connected_sockets(request, user['user_id'], False, cutoff)
 
     return {"message": "Password has been reset successfully. Please sign in with your new password."}
 
@@ -624,12 +711,14 @@ class VerifyEmailRequest(BaseModel):
 @router.post("/verify-email")
 async def verify_email(data: VerifyEmailRequest, request: Request):
     """Verify the current authenticated user's email using a valid, unexpired code."""
-    payload = await verify_token(request)
-    if payload.get('is_guest'):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Guests don't have an email to verify")
-
-    users = get_users_collection()
-    user = await users.find_one({"user_id": payload['user_id']}, {"_id": 0})
+    try:
+        payload = await verify_token(request)
+        if payload.get('is_guest'):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Guests don't have an email to verify")
+        users = get_users_collection()
+        user = await users.find_one({"user_id": payload['user_id']}, {"_id": 0})
+    except PyMongoError:
+        return _challenge_db_error()
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
@@ -650,53 +739,63 @@ async def verify_email(data: VerifyEmailRequest, request: Request):
             detail="Too many incorrect attempts. Please request a new code."
         )
 
+    challenge_filter = {
+        **_current_challenge_filter(user, "email_verification"),
+        "email_verified": {"$ne": True},
+    }
     code_hash = hashlib.sha256(data.code.encode()).hexdigest()
-    if code_hash != user['email_verification_code_hash']:
-        await users.update_one({"user_id": user['user_id']}, {"$inc": {"email_verification_attempts": 1}})
-        raise invalid_code_error()
+    try:
+        if not secrets.compare_digest(code_hash, _challenge_digest(user['email_verification_code_hash'])):
+            await users.update_one(challenge_filter, {"$inc": {"email_verification_attempts": 1}})
+            raise invalid_code_error()
 
-    await users.update_one(
-        {"user_id": user['user_id']},
-        {
-            "$set": {"email_verified": True},
-            "$unset": {
-                "email_verification_code_hash": "",
-                "email_verification_expires_at": "",
-                "email_verification_attempts": ""
-            }
-        }
-    )
+        result = await users.update_one(
+            challenge_filter,
+            {
+                "$set": {"email_verified": True},
+                "$unset": {
+                    "email_verification_code_hash": "",
+                    "email_verification_expires_at": "",
+                    "email_verification_attempts": ""
+                },
+            },
+        )
+        if result.matched_count == 1:
+            return {"message": "Email verified successfully"}
+        current = await users.find_one({"user_id": user['user_id']}, {"email_verified": 1, "_id": 0})
+    except PyMongoError:
+        return _challenge_db_error()
 
-    return {"message": "Email verified successfully"}
+    if current and current.get('email_verified'):
+        return {"message": "Email already verified"}
+    raise invalid_code_error()
 
 @router.post("/resend-verification-email")
 async def resend_verification_email(request: Request):
     """Resend the verification code for the currently authenticated user."""
-    payload = await verify_token(request)
-    if payload.get('is_guest'):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Guests don't have an email to verify")
+    try:
+        payload = await verify_token(request)
+        if payload.get('is_guest'):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Guests don't have an email to verify")
+        users = get_users_collection()
+        user = await users.find_one({"user_id": payload['user_id']}, {"_id": 0})
+        if not user:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+        if user.get('email_verified'):
+            return {"message": "Email already verified"}
 
-    users = get_users_collection()
-    user = await users.find_one({"user_id": payload['user_id']}, {"_id": 0})
-    if not user:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+        raw_code = await _issue_challenge(
+            users, user, "email_verification", EMAIL_VERIFICATION_CODE_TTL_MINUTES,
+        )
+        if raw_code is None:
+            current = await users.find_one({"user_id": user['user_id']}, {"email_verified": 1, "_id": 0})
+            if current and current.get('email_verified'):
+                return {"message": "Email already verified"}
+    except PyMongoError:
+        return _challenge_db_error()
 
-    if user.get('email_verified'):
-        return {"message": "Email already verified"}
-
-    raw_code, code_hash = _generate_code_pair()
-    expires_at = int(
-        (datetime.now(timezone.utc) + timedelta(minutes=EMAIL_VERIFICATION_CODE_TTL_MINUTES)).timestamp()
-    )
-    await users.update_one(
-        {"user_id": user['user_id']},
-        {"$set": {
-            "email_verification_code_hash": code_hash,
-            "email_verification_expires_at": expires_at,
-            "email_verification_attempts": 0
-        }}
-    )
-    await send_verification_email(user['email'], raw_code)
+    if raw_code is not None:
+        await send_verification_email(user['email'], raw_code)
 
     return {"message": "Verification code sent"}
 
@@ -709,20 +808,14 @@ async def logout(request: Request):
     only relying on the client discarding the token locally.
     """
     payload = await verify_token(request)
-    now_ts = int(datetime.now(timezone.utc).timestamp())
-
-    if payload.get('is_guest'):
-        guests = get_guests_collection()
-        await guests.update_one(
-            {"guest_id": payload['user_id']},
-            {"$set": {"token_valid_after": now_ts, "currentSessionId": None}}
-        )
-    else:
-        users = get_users_collection()
-        await users.update_one(
-            {"user_id": payload['user_id']},
-            {"$set": {"token_valid_after": now_ts, "currentSessionId": None}}
-        )
+    cutoff = new_revocation_cutoff()
+    user_id = payload['user_id']
+    is_guest = payload.get('is_guest', False)
+    accounts = get_guests_collection() if is_guest else get_users_collection()
+    id_field = 'guest_id' if is_guest else 'user_id'
+    # The realtime disconnect path clears only the exact session it detaches.
+    await accounts.update_one({id_field: user_id}, {"$max": {"token_valid_after": cutoff}})
+    await revoke_connected_sockets(request, user_id, is_guest, cutoff)
 
     return {"message": "Logged out successfully"}
 
@@ -820,7 +913,7 @@ async def google_auth(data: GoogleAuthRequest, request: Request):
     if forwarded_for:
         client_ip = forwarded_for.split(',')[0].strip()
     
-    country_info = CountryService.get_country_from_ip(client_ip, data.browser_locale)
+    country_info = await CountryService.get_country_from_ip_async(client_ip, data.browser_locale)
     
     # Check if user exists by Firebase UID or email
     existing_user = None
@@ -1004,7 +1097,7 @@ async def social_auth(data: SocialAuthRequest, request: Request):
     if forwarded_for:
         client_ip = forwarded_for.split(',')[0].strip()
     
-    country_info = CountryService.get_country_from_ip(client_ip, data.browser_locale)
+    country_info = await CountryService.get_country_from_ip_async(client_ip, data.browser_locale)
     
     # Handle anonymous users - create as guest
     if data.isAnonymous or data.provider == 'anonymous':

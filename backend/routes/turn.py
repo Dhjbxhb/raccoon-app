@@ -10,7 +10,10 @@ import hmac
 import hashlib
 import base64
 import time
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, HTTPException, Response
+
+from middleware.auth_middleware import verify_token
+from services.ban_service import ban_service
 
 router = APIRouter()
 
@@ -20,7 +23,14 @@ TURN_CRED_TTL_SECONDS = 3600  # credentials valid for 1 hour
 
 
 @router.get('/turn-credentials')
-async def get_turn_credentials():
+async def get_turn_credentials(response: Response, session: dict = Depends(verify_token)):
+    is_banned, _, _ = await ban_service.check_ban_status(
+        session['user_id'], session.get('is_guest', False)
+    )
+    if is_banned:
+        raise HTTPException(status_code=403, detail="Account is banned")
+
+    response.headers['Cache-Control'] = 'private, no-store'
     if not TURN_SECRET:
         return {'iceServers': []}
 

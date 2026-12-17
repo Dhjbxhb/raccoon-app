@@ -61,7 +61,7 @@ async def test_google_login_fixes_stale_unverified_email():
 
     with patch.object(auth_module, 'get_users_collection', return_value=fake_users), \
          patch.object(auth_module, 'verify_firebase_id_token', return_value={'uid': 'firebase-uid-1', 'email': 'saif@example.com'}), \
-         patch.object(auth_module.CountryService, 'get_country_from_ip', return_value={'country': 'Pakistan', 'countryCode': 'PK', 'flag': '🇵🇰'}), \
+         patch.object(auth_module.CountryService, 'get_country_from_ip_async', return_value={'country': 'Pakistan', 'countryCode': 'PK', 'flag': '🇵🇰'}), \
          patch.object(auth_module.AuthService, 'create_token', return_value='fake-jwt'):
 
         data = auth_module.GoogleAuthRequest(uid='client-supplied-uid', email='saif@example.com', idToken='fake-id-token')
@@ -92,7 +92,7 @@ async def test_google_login_does_not_touch_already_verified_email():
 
     with patch.object(auth_module, 'get_users_collection', return_value=fake_users), \
          patch.object(auth_module, 'verify_firebase_id_token', return_value={'uid': 'firebase-uid-2', 'email': 'verified@example.com'}), \
-         patch.object(auth_module.CountryService, 'get_country_from_ip', return_value={'country': 'Pakistan', 'countryCode': 'PK', 'flag': '🇵🇰'}), \
+         patch.object(auth_module.CountryService, 'get_country_from_ip_async', return_value={'country': 'Pakistan', 'countryCode': 'PK', 'flag': '🇵🇰'}), \
          patch.object(auth_module.AuthService, 'create_token', return_value='fake-jwt'):
 
         data = auth_module.GoogleAuthRequest(uid='client-supplied-uid', email='verified@example.com', idToken='fake-id-token')
@@ -118,8 +118,9 @@ async def test_social_login_also_fixes_stale_unverified_email():
     fake_users = make_fake_users_collection(existing_user)
 
     with patch.object(auth_module, 'get_users_collection', return_value=fake_users), \
+         patch.object(auth_module, 'get_guests_collection', return_value=MagicMock()), \
          patch.object(auth_module, 'verify_firebase_id_token', return_value={'uid': 'firebase-uid-3', 'email': 'raj@example.com'}), \
-         patch.object(auth_module.CountryService, 'get_country_from_ip', return_value={'country': 'India', 'countryCode': 'IN', 'flag': '🇮🇳'}), \
+         patch.object(auth_module.CountryService, 'get_country_from_ip_async', return_value={'country': 'India', 'countryCode': 'IN', 'flag': '🇮🇳'}), \
          patch.object(auth_module.AuthService, 'create_token', return_value='fake-jwt'):
 
         data = auth_module.SocialAuthRequest(uid='client-supplied-uid', email='raj@example.com', provider='google', idToken='fake-id-token')

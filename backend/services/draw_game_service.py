@@ -4,11 +4,22 @@ Handles game state, word selection, guess validation, and score tracking
 """
 from typing import Dict, List, Optional, Set
 from datetime import datetime, timezone
+import asyncio
 import logging
+import math
+import re
 import uuid
 import random
 
 logger = logging.getLogger(__name__)
+
+# The 800x600 client samples points more than two pixels apart in a 30s round.
+MAX_POINTS_PER_STROKE = 4096
+MAX_POINTS_PER_CANVAS = 12288
+MAX_STROKES_PER_CANVAS = 512
+MAX_PENDING_CANVAS_CHANGES = 8
+MAX_COORDINATE = 16384
+STROKE_COLOR = re.compile(r'#[0-9a-fA-F]{6}')
 
 # Word bank for drawing — 200+ drawable words, varied difficulty
 WORD_BANK = [
@@ -100,6 +111,9 @@ class DrawGameService:
         """
         if len(players) < 2 or len(players) > 4:
             return {'error': 'Game requires 2-4 players'}
+        existing = self.active_games.get(session_id)
+        if existing is not None and existing['status'] == 'active':
+            return {'error': 'A drawing game is already active'}
         
         # Generate room code
         room_code = ''.join(random.choices('ABCDEFGHJKLMNPQRSTUVWXYZ23456789', k=6))
@@ -134,7 +148,10 @@ class DrawGameService:
             'status': 'active',
             'winner_id': None,
             'winner_username': None,
-            'canvas_data': [],  # Drawing strokes for sync
+            'canvas_data': [],
+            'canvas_points': 0,
+            'canvas_lock': asyncio.Lock(),
+            'pending_canvas_changes': 0,
             'created_at': datetime.now(timezone.utc).isoformat(),
             'updated_at': datetime.now(timezone.utc).isoformat()
         }
@@ -200,13 +217,45 @@ class DrawGameService:
         if player_id != game['current_drawer_id']:
             return {'error': 'Only the drawer can draw'}
         
-        # Add stroke to canvas data
+        if not isinstance(stroke_data, dict):
+            return {'error': 'Invalid drawing stroke.'}
+        points = stroke_data.get('points')
+        color = stroke_data.get('color')
+        width = stroke_data.get('width')
+        tool = stroke_data.get('tool')
+        if not isinstance(points, list) or len(points) < 2:
+            return {'error': 'Invalid drawing stroke.'}
+        if len(points) > MAX_POINTS_PER_STROKE:
+            return {'error': 'Stroke is too long. Lift the pen sooner to draw a shorter stroke.'}
+        if (
+            len(game['canvas_data']) >= MAX_STROKES_PER_CANVAS
+            or game['canvas_points'] + len(points) > MAX_POINTS_PER_CANVAS
+        ):
+            return {'error': 'Canvas is full. Undo a stroke or clear the canvas to keep drawing.'}
+        if (
+            not isinstance(color, str) or STROKE_COLOR.fullmatch(color) is None
+            or type(width) not in (int, float) or not 0 < width <= 64
+            or tool not in ('pen', 'eraser')
+        ):
+            return {'error': 'Invalid drawing stroke.'}
+
+        for point in points:
+            if not isinstance(point, list) or len(point) != 2 or any(
+                type(value) not in (int, float) or not -MAX_COORDINATE <= value <= MAX_COORDINATE
+                or not math.isfinite(value) for value in point
+            ):
+                return {'error': 'Invalid drawing stroke.'}
+
         stroke = {
             'id': str(uuid.uuid4()),
             'timestamp': datetime.now(timezone.utc).isoformat(),
-            **stroke_data
+            'points': [point.copy() for point in points],
+            'color': color,
+            'width': width,
+            'tool': tool,
         }
         game['canvas_data'].append(stroke)
+        game['canvas_points'] += len(points)
         game['updated_at'] = datetime.now(timezone.utc).isoformat()
         
         return {
@@ -225,6 +274,7 @@ class DrawGameService:
         
         if game['canvas_data']:
             removed = game['canvas_data'].pop()
+            game['canvas_points'] -= len(removed['points'])
             return {'success': True, 'removed_stroke_id': removed['id']}
         
         return {'success': True, 'removed_stroke_id': None}
@@ -239,6 +289,7 @@ class DrawGameService:
             return {'error': 'Only the drawer can clear'}
         
         game['canvas_data'] = []
+        game['canvas_points'] = 0
         game['updated_at'] = datetime.now(timezone.utc).isoformat()
         
         return {'success': True}
@@ -342,6 +393,8 @@ class DrawGameService:
         # Check if game is over
         if game['current_round'] >= game['total_rounds']:
             game['status'] = 'finished'
+            game['canvas_data'] = []
+            game['canvas_points'] = 0
             
             # Determine winner
             max_score = max(game['player_scores'].values())
@@ -397,6 +450,7 @@ class DrawGameService:
         # Reset round state
         game['guessed_players'] = []
         game['canvas_data'] = []
+        game['canvas_points'] = 0
         game['round_active'] = True
         game['round_start_time'] = datetime.now(timezone.utc).isoformat()
         game['updated_at'] = datetime.now(timezone.utc).isoformat()
@@ -413,6 +467,8 @@ class DrawGameService:
         game = self.active_games.pop(session_id, None)
         if game:
             game['status'] = 'finished'
+            game['canvas_data'] = []
+            game['canvas_points'] = 0
             game['updated_at'] = datetime.now(timezone.utc).isoformat()
             return self._get_game_state(game)
         return None
@@ -490,7 +546,7 @@ class DrawGameService:
             'status': game['status'],
             'winner_id': game['winner_id'],
             'winner_username': game['winner_username'],
-            'canvas_data': game['canvas_data'],
+            'canvas_data': game['canvas_data'].copy(),
             'scores': game['player_scores']
         }
 
