@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Header, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, PositiveInt
 from typing import Optional, List
 from datetime import datetime, timezone, timedelta
 from services.auth_service import AuthService, token_is_current, token_issued_at
@@ -28,14 +28,14 @@ class AdminUpdate(BaseModel):
 
 class BanUpdate(BaseModel):
     is_banned: bool
-    duration_hours: Optional[int] = None  # None = permanent
+    duration_hours: Optional[PositiveInt] = None  # None = permanent
     reason: Optional[str] = None
 
 class ReportAction(BaseModel):
     status: str  # reviewed, ignored, actioned
     admin_notes: Optional[str] = None
     ban_user: Optional[bool] = False
-    ban_duration_hours: Optional[int] = None
+    ban_duration_hours: Optional[PositiveInt] = None
 
 class CreateReport(BaseModel):
     reported_id: str
@@ -77,7 +77,7 @@ async def get_current_admin(authorization: Optional[str] = Header(None)):
     if not admin_user.get('is_admin', False):
         raise HTTPException(status_code=403, detail="Admin access required")
 
-    if admin_user.get('is_banned', False):
+    if await ban_service.member_ban_active(admin_user):
         raise HTTPException(status_code=403, detail="Account is banned")
 
     payload['username'] = admin_user.get('username', 'Admin')
@@ -405,10 +405,7 @@ async def get_user_details(user_id: str, admin = Depends(get_current_admin)):
 @router.post("/users/{user_id}/ban")
 async def ban_user(user_id: str, data: BanUpdate, request: Request, admin = Depends(get_current_admin)):
     """Ban or unban a user with optional duration and full audit logging"""
-    users_collection = get_users_collection()
-    
-    # Get target user info for logging
-    target_user = await users_collection.find_one({'user_id': user_id}, {'_id': 0, 'username': 1})
+    target_user, is_guest = await ban_service.find_target(user_id)
     if not target_user:
         raise HTTPException(status_code=404, detail="User not found")
     
@@ -425,7 +422,7 @@ async def ban_user(user_id: str, data: BanUpdate, request: Request, admin = Depe
             reason=data.reason,
             duration_hours=data.duration_hours,
             banned_by=admin['user_id'],
-            is_guest=False
+            is_guest=is_guest
         )
         
         # Determine action type for audit log
@@ -455,7 +452,7 @@ async def ban_user(user_id: str, data: BanUpdate, request: Request, admin = Depe
         await ban_service.unban_user(
             user_id=user_id,
             unbanned_by=admin['user_id'],
-            is_guest=False
+            is_guest=is_guest
         )
         
         # Log the unban action
@@ -632,12 +629,17 @@ async def get_reports(
 async def action_report(report_id: str, data: ReportAction, request: Request, admin = Depends(get_current_admin)):
     """Take action on a report with full audit logging"""
     reports_collection = get_reports_collection()
-    users_collection = get_users_collection()
-    
     report = await reports_collection.find_one({'report_id': report_id}, {'_id': 0})
     if not report:
         raise HTTPException(status_code=404, detail="Report not found")
-    
+
+    if data.ban_user and report.get('reported_id'):
+        reported_user, is_guest = await ban_service.find_target(
+            report['reported_id'], report.get('reported_is_guest')
+        )
+        if not reported_user:
+            raise HTTPException(status_code=404, detail="Reported user not found")
+
     # Get client IP for audit
     client_ip = request.client.host
     forwarded_for = request.headers.get('X-Forwarded-For')
@@ -686,15 +688,12 @@ async def action_report(report_id: str, data: ReportAction, request: Request, ad
     
     # Ban user if requested
     if data.ban_user and report.get('reported_id'):
-        reported_user = await users_collection.find_one({'user_id': report['reported_id']}, {'_id': 0, 'username': 1})
-        
-        # Use ban service
         await ban_service.ban_user(
             user_id=report['reported_id'],
             reason=f"Banned from report: {report.get('reason')}",
             duration_hours=data.ban_duration_hours,
             banned_by=admin['user_id'],
-            is_guest=False
+            is_guest=is_guest
         )
         
         # Log the ban action separately

@@ -13,6 +13,8 @@ from pydantic import BaseModel, Field, field_validator
 from typing import Optional, List
 from datetime import datetime, timezone, timedelta
 from services.auth_service import AuthService
+from services.ban_service import ban_service
+from services.moderation_enforcement import apply_report_threshold
 from services.db_service import (
     get_users_collection, 
     get_guests_collection, 
@@ -61,8 +63,8 @@ async def get_moderator_user(authorization: Optional[str] = Header(None)):
     # Check if user is moderator or admin
     users_collection = get_users_collection()
     user_data = await users_collection.find_one(
-        {'user_id': user['user_id']}, 
-        {'_id': 0, 'is_moderator': 1, 'is_admin': 1}
+        {'user_id': user['user_id']},
+        {'_id': 0, 'user_id': 1, 'is_moderator': 1, 'is_admin': 1, 'is_banned': 1, 'ban_expires_at': 1}
     )
     
     if not user_data:
@@ -70,6 +72,9 @@ async def get_moderator_user(authorization: Optional[str] = Header(None)):
     
     if not (user_data.get('is_moderator') or user_data.get('is_admin')):
         raise HTTPException(status_code=403, detail="Moderator access required")
+
+    if await ban_service.member_ban_active(user_data):
+        raise HTTPException(status_code=403, detail="Account is banned")
     
     return user
 
@@ -201,6 +206,9 @@ async def create_report(
         }
     )
     
+    # Rule B: 10 reports within a rolling 2 hours (Phase 2 section 9).
+    await apply_report_threshold(data.reported_id, reported_is_guest)
+
     logger.info(f"Report {report_id} created: {reporter_id} reported {data.reported_id} for {reason_category}")
     
     return ReportResponse(
@@ -334,16 +342,15 @@ async def update_report(
     if data.action_reason:
         update_data['action_reason'] = data.action_reason
     
+    if data.action_taken:
+        await apply_moderation_action(report, data.action_taken, moderator['user_id'])
+
     await reports_collection.update_one(
         {'report_id': report_id},
         {'$set': update_data}
     )
     
     logger.info(f"Report {report_id} updated by moderator {moderator['user_id']}")
-    
-    # If action involves a ban, update the reported user
-    if data.action_taken and data.action_taken != 'none' and data.action_taken != 'warning':
-        await apply_moderation_action(report['reported_id'], data.action_taken)
     
     return {"message": "Report updated successfully", "report_id": report_id}
 
@@ -430,39 +437,30 @@ async def get_user_reports(
 
 # === Helper Functions ===
 
-async def apply_moderation_action(user_id: str, action: str):
-    """Apply moderation action to a user"""
-    users_collection = get_users_collection()
-    guests_collection = get_guests_collection()
-    
-    now = datetime.now(timezone.utc)
-    update_data = {}
-    
-    if action == ModerationAction.TEMP_BAN_1H.value:
-        update_data['banned_until'] = (now + timedelta(hours=1)).isoformat()
-    elif action == ModerationAction.TEMP_BAN_24H.value:
-        update_data['banned_until'] = (now + timedelta(hours=24)).isoformat()
-    elif action == ModerationAction.TEMP_BAN_7D.value:
-        update_data['banned_until'] = (now + timedelta(days=7)).isoformat()
-    elif action == ModerationAction.PERMANENT_BAN.value:
-        update_data['is_banned'] = True
-        update_data['banned_at'] = now.isoformat()
-    elif action == ModerationAction.ACCOUNT_DELETED.value:
-        update_data['is_deleted'] = True
-        update_data['deleted_at'] = now.isoformat()
-    
-    if update_data:
-        # Try updating in users collection
-        result = await users_collection.update_one(
-            {'user_id': user_id},
-            {'$set': update_data}
+async def apply_moderation_action(report: dict, action: str, moderator_id: str):
+    durations = {
+        ModerationAction.TEMP_BAN_1H.value: 1,
+        ModerationAction.TEMP_BAN_24H.value: 24,
+        ModerationAction.TEMP_BAN_7D.value: 168,
+        ModerationAction.PERMANENT_BAN.value: None,
+    }
+    if action not in durations and action != ModerationAction.ACCOUNT_DELETED.value:
+        return
+
+    user_id = report['reported_id']
+    target, is_guest = await ban_service.find_target(user_id, report.get('reported_is_guest'))
+    if not target:
+        raise HTTPException(status_code=404, detail="Reported user not found")
+
+    if action in durations:
+        await ban_service.ban_user(
+            user_id=user_id, reason=f"Banned from report: {report.get('reason')}",
+            duration_hours=durations[action], banned_by=moderator_id, is_guest=is_guest,
         )
-        
-        # If not found, try guests collection
-        if result.matched_count == 0:
-            await guests_collection.update_one(
-                {'guest_id': user_id},
-                {'$set': update_data}
-            )
-        
-        logger.info(f"Applied moderation action {action} to user {user_id}")
+    else:
+        collection = get_guests_collection() if is_guest else get_users_collection()
+        await collection.update_one(
+            {'guest_id' if is_guest else 'user_id': user_id},
+            {'$set': {'is_deleted': True, 'deleted_at': datetime.now(timezone.utc).isoformat()}},
+        )
+    logger.info("Applied moderation action %s to user %s", action, user_id)

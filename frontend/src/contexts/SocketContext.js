@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useEffect, useState, useRef, useCallback } from 'react';
 import { io } from 'socket.io-client';
+import { toast } from 'sonner';
 import { useAuth } from './AuthContext';
 
 const SocketContext = createContext();
@@ -91,6 +92,25 @@ export const SocketProvider = ({ children }) => {
 
     // Store in ref immediately
     socketRef.current = newSocket;
+
+    // Match and room chat share a socket. Register only once per connection.
+    newSocket.on('message_warning', (data) => {
+      toast.warning(data?.message || 'Please follow the community guidelines.', {
+        id: 'chat-moderation-warning',
+      });
+    });
+
+    newSocket.on('user_banned', (data) => {
+      authPendingRef.current = false;
+      const expiry = data?.expires_at ? new Date(data.expires_at) : null;
+      const until = expiry && Number.isFinite(expiry.getTime())
+        ? `Access suspended until ${expiry.toLocaleString()}`
+        : 'Account access restricted';
+      toast.error(until, {
+        id: 'account-restriction',
+        description: data?.reason || 'Please review the community guidelines.',
+      });
+    });
 
     newSocket.on('connect', () => {
       console.log('Socket connected:', newSocket.id);

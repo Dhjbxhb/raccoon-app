@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from itertools import count
 import uuid
 import asyncio
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Callable
 from bson import ObjectId
 from pymongo.results import UpdateResult
@@ -40,7 +40,17 @@ from services.db_service import (
 )
 from services.game_service import feud_service
 from services.moderation_service import content_moderator
-from services.chat_moderation import filter_message, is_message_allowed
+from services.moderation_enforcement import (
+    ACTION_WARNING,
+    CAMERA_SUSPENDED,
+    CAMERA_WARNING,
+    TEXT_WARNING_LIMIT,
+    VIOLATION_SUSPENSION_MINUTES,
+    handle_camera_violation,
+    handle_text_violation,
+)
+from services.camera_moderation import STATUS_CONFIRMED, camera_verifier
+from models.message import MessageCreate
 import services.room_service as room_service
 from utils.validators import calculate_age
 
@@ -64,6 +74,9 @@ class SocketOwner:
 
 
 active_user_sockets: dict[str, SocketOwner] = {}
+CAMERA_FRAME_MIN_INTERVAL = 10  # seconds between verified frames per sender
+CAMERA_FRAME_TRACKING_LIMIT = 10_000
+camera_frame_last_sent: dict[str, float] = {}
 
 
 def build_partner_payload(partner_user: dict) -> dict:
@@ -1554,15 +1567,8 @@ async def register_socket_handlers(
                     }, room=sid)
                     return
             
-            content = data.get('content', '').strip()
+            raw_content = data.get('content')
             temp_id = data.get('temp_id')  # Client-side temporary ID for optimistic UI
-            
-            if not content:
-                await sio.emit('message_failed', {
-                    'temp_id': temp_id,
-                    'error': 'Empty message'
-                }, room=sid)
-                return
             
             context = await get_realtime_context(user_id, data.get('context_type'))
             if not context:
@@ -1575,33 +1581,80 @@ async def register_socket_handlers(
             room_id = context['session_id']
             partner_data = get_partner_from_context(context, user_id)
             
-            # Apply chat moderation filter
-            is_allowed, block_reason = is_message_allowed(content)
-            if not is_allowed:
-                content = filter_message(content)
-                await sio.emit('message_warning', {
-                    'reason': 'Your message was filtered for inappropriate content.',
-                    'message': 'Please keep the conversation respectful.'
+            if data.get('session_id') and data['session_id'] != room_id:
+                await sio.emit('message_failed', {
+                    'temp_id': temp_id, 'error': 'This conversation has ended.', 'retryable': False
                 }, room=sid)
-            
-            # AI moderation if available
+                return
+
+            try:
+                content = MessageCreate(
+                    content=raw_content.strip() if isinstance(raw_content, str) else '',
+                    session_id=room_id,
+                ).content
+            except ValueError:
+                await sio.emit('message_failed', {
+                    'temp_id': temp_id,
+                    'error': 'Enter a message of up to 1,000 characters.',
+                    'retryable': False,
+                }, room=sid)
+                return
+
             moderation_result = await content_moderator.moderate(content, user_id, use_ai=True)
-            
-            if moderation_result.is_flagged:
-                if moderation_result.action == "block":
+            if not is_current_context(session.get('owner'), context):
+                return
+            if moderation_result.violation:
+                # Confirmed violation: not delivered. Warnings for the first two offenses in
+                # 24 hours, then a timed suspension with admin notice on the third.
+                owner = session.get('owner')
+                is_guest = bool(owner.is_guest) if owner else False
+                action, expiry, warnings_issued = await handle_text_violation(
+                    user_id, is_guest, moderation_result.violation
+                )
+                if action == ACTION_WARNING:
+                    remaining = TEXT_WARNING_LIMIT - warnings_issued
                     await sio.emit('message_failed', {
                         'temp_id': temp_id,
-                        'error': 'Message blocked due to policy violation',
-                        'reason': moderation_result.reason
+                        'error': (
+                            f'Warning {warnings_issued} of {TEXT_WARNING_LIMIT}: your message broke '
+                            'the community guidelines and was not sent. '
+                            f'{remaining} more warning(s) before your account is suspended.'
+                        ),
+                        'reason': 'violation_warning',
+                        'retryable': False,
                     }, room=sid)
-                    logger.warning(f"Message blocked from {user_id}: {moderation_result.reason}")
                     return
-                elif moderation_result.action == "warn":
-                    await sio.emit('message_warning', {
-                        'reason': moderation_result.reason,
-                        'message': 'Please be mindful of our community guidelines.'
-                    }, room=sid)
-            
+                await sio.emit('user_banned', {
+                    'reason': (
+                        'Your account is suspended for '
+                        f'{VIOLATION_SUSPENSION_MINUTES} minutes after repeated community guideline violations.'
+                    ),
+                    'expires_at': expiry,
+                }, room=sid)
+                logger.warning('Automatic suspension applied to %s (%s)', user_id, moderation_result.violation)
+                await sio.disconnect(sid)
+                return
+            if moderation_result.action in ('block', 'retry'):
+                retry = moderation_result.action == 'retry'
+                limited = moderation_result.reason == 'rate_limit'
+                error = 'Message blocked by community guidelines.'
+                if retry:
+                    error = 'Message not sent. Safety check unavailable. Please retry.'
+                elif limited:
+                    error = 'Too many messages. Please wait before retrying.'
+                await sio.emit('message_failed', {
+                    'temp_id': temp_id, 'error': error, 'reason': moderation_result.reason,
+                    'retryable': retry or limited,
+                }, room=sid)
+                return
+            if moderation_result.action == 'warn':
+                content = moderation_result.filtered_text or content
+                await sio.emit('message_warning', {
+                    'reason': moderation_result.reason,
+                    'message': 'Your message was filtered.' if moderation_result.filtered_text
+                               else 'Please be mindful of our community guidelines.'
+                }, room=sid)
+
             # Get sender info
             if context['user1'] and context['user1']['user_id'] == user_id:
                 sender = context['user1']
@@ -1678,6 +1731,66 @@ async def register_socket_handlers(
                 'error': 'Server error'
             }, room=sid)
     
+    @sio.event
+    async def camera_frame(sid, data):
+        """Verify a frame of the partner's camera that the client flagged.
+
+        The offender is taken from the server-side match context, never from the
+        payload. Frames are checked, then discarded. They are not stored or logged.
+        """
+        data = data if isinstance(data, dict) else {}
+        async with owned_session(sid) as session:
+            user_id = session.get('user_id')
+            owner = session.get('owner')
+            if not user_id:
+                return
+            context = await get_realtime_context(user_id, data.get('context_type'))
+            if not context or data.get('session_id') != context['session_id']:
+                return  # stale or foreign frame
+            partner = get_partner_from_context(context, user_id)
+            if not partner or not partner.get('user_id'):
+                return
+            now = monotonic()
+            last = camera_frame_last_sent.get(user_id)
+            if last is not None and now - last < CAMERA_FRAME_MIN_INTERVAL:
+                return
+            if len(camera_frame_last_sent) >= CAMERA_FRAME_TRACKING_LIMIT:
+                camera_frame_last_sent.clear()
+            camera_frame_last_sent[user_id] = now
+
+        partner_id = partner['user_id']
+        status, category = await camera_verifier.verify(data.get('frame'))
+        if not is_current_context(owner, context):
+            return
+        await sio.emit('camera_check', {'status': status}, room=sid)
+        if status != STATUS_CONFIRMED:
+            return
+
+        _, partner_is_guest = await ban_service.find_target(partner_id)
+        action, expiry, warnings_issued = await handle_camera_violation(partner_id, partner_is_guest, category)
+        partner_socket = partner.get('socket_id')
+        if not partner_socket:
+            return
+        if action == CAMERA_WARNING:
+            remaining = TEXT_WARNING_LIMIT - warnings_issued
+            await sio.emit('message_warning', {
+                'reason': 'camera',
+                'message': (
+                    f'Warning {warnings_issued} of {TEXT_WARNING_LIMIT}: your camera showed content '
+                    f'that is not allowed. {remaining} more warning(s) before your account is '
+                    f'suspended for {VIOLATION_SUSPENSION_MINUTES} minutes.'
+                ),
+            }, room=partner_socket)
+        elif action == CAMERA_SUSPENDED:
+            await sio.emit('user_banned', {
+                'reason': (
+                    f'Your account is suspended for {VIOLATION_SUSPENSION_MINUTES} minutes '
+                    'after repeated camera violations.'
+                ),
+                'expires_at': expiry,
+            }, room=partner_socket)
+            await sio.disconnect(partner_socket)
+
     @sio.event
     async def fetch_chat_history(sid, data):
         """

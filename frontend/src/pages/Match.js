@@ -6,6 +6,7 @@ import { useRoomLobby } from '@/contexts/RoomLobbyContext';
 import { useMatching } from '@/hooks/useMatching';
 import { useChat } from '@/hooks/useChat';
 import { useWebRTC } from '@/hooks/useWebRTC';
+import { useRemoteVideoGuard } from '@/hooks/useRemoteVideoGuard';
 import { toast } from 'sonner';
 import { 
   ArrowLeft, Loader2, Trophy, 
@@ -131,6 +132,14 @@ const Match = () => {
     remoteStream,
     endCall
   } = useWebRTC(socket, sessionId, partner?.user_id, true);
+
+  // Camera safety check on the partner's incoming video (confirmed server-side).
+  useRemoteVideoGuard({
+    socket,
+    sessionId,
+    videoRef: remoteVideoRef,
+    enabled: Boolean(remoteStream && sessionId),
+  });
 
   const isPremium = user?.is_premium === true;
 

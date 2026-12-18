@@ -4,6 +4,7 @@ import PrivateRoom from './PrivateRoom';
 
 let mockSocket;
 let mockLobbyRoom;
+let mockRoomChat;
 const mockNavigate = jest.fn();
 const mockResetGame = jest.fn();
 
@@ -17,7 +18,7 @@ jest.mock('@/contexts/SocketContext', () => ({
 }));
 jest.mock('@/contexts/RoomLobbyContext', () => ({
   useRoomLobby: () => ({
-    roomState: mockLobbyRoom, roomChat: { messages: [] }, roomVoice: {},
+    roomState: mockLobbyRoom, roomChat: mockRoomChat, roomVoice: {},
     roomGameState: {}, resetRoomGameState: mockResetGame,
   }),
 }));
@@ -51,6 +52,7 @@ beforeEach(() => {
   jest.useFakeTimers();
   mockSocket = makeSocket();
   mockLobbyRoom = null;
+  mockRoomChat = { messages: [], retryMessage: jest.fn() };
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -65,6 +67,21 @@ afterEach(async () => {
 });
 
 const query = id => container.querySelector(`[data-testid="${id}"]`);
+
+test('room shows Retry for unavailable checks and no Retry for blocked messages', async () => {
+  mockLobbyRoom = { room_id: 'room', code: 'ABCDE', players: [{ id: 'me' }], status: 'waiting' };
+  const failed = { sender_id: 'me', status: 'failed', content: 'Test', temp_id: 'retry', error: 'Please retry.' };
+  mockRoomChat.messages = [
+    failed,
+    { ...failed, temp_id: 'blocked', retryable: false, error: 'Blocked' },
+  ];
+  await act(async () => root.render(<PrivateRoom />));
+  const alerts = container.querySelectorAll('[role="alert"]');
+  expect(alerts[0].textContent).toContain('Please retry.');
+  alerts[0].querySelector('button').click();
+  expect(mockRoomChat.retryMessage).toHaveBeenCalledWith('retry');
+  expect(alerts[1].querySelector('button')).toBeNull();
+});
 const click = id => act(async () => { query(id).click(); });
 
 async function enterCode(code) {

@@ -15,6 +15,7 @@ from utils.validators import validate_age, validate_password, validate_username
 from middleware.auth_middleware import verify_token
 from services.premium_service import premium_service
 from services.firebase_service import verify_firebase_id_token
+from services.ban_service import ban_service
 from services.email_service import send_password_reset_email, send_verification_email
 import secrets
 import hashlib
@@ -295,7 +296,6 @@ async def login(data: LoginRequest):
         )
     
     # Check ban status
-    from services.ban_service import ban_service
     is_banned, ban_reason, ban_expires = await ban_service.check_ban_status(
         user_dict['user_id'], 
         is_guest=False
@@ -957,7 +957,7 @@ async def google_auth(data: GoogleAuthRequest, request: Request):
             logger.info(f"Marked email_verified=True for {existing_user['user_id']} (verified via Google)")
 
         # Check if banned
-        if existing_user.get('is_banned', False):
+        if await ban_service.member_ban_active(existing_user):
             logger.warning(f"Banned user attempted login: {existing_user['user_id']}")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -1216,7 +1216,7 @@ async def social_auth(data: SocialAuthRequest, request: Request):
             logger.info(f"Marked email_verified=True for {existing_user['user_id']} (verified via {data.provider})")
 
         # Check if banned
-        if existing_user.get('is_banned', False):
+        if await ban_service.member_ban_active(existing_user):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Your account has been banned"

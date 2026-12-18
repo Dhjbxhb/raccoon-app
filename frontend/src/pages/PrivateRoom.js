@@ -468,7 +468,18 @@ const PrivateRoom = () => {
                 ) : roomChat.messages.map((message) => (
                   <div key={message.message_id || message.temp_id} className="rounded-xl bg-white/5 px-3 py-2">
                     <div className="text-xs font-semibold text-purple-300">{message.sender_username || 'User'}</div>
-                    <div className="text-sm text-white/90">{message.content}</div>
+                    <div className="break-words text-sm text-white/90">{message.content}</div>
+                    {message.status === 'failed' && message.sender_id === myId && (
+                      <div role="alert" className="mt-1 flex flex-wrap items-center gap-2 text-xs text-red-300">
+                        <span>{message.error || 'Message not sent.'}</span>
+                        {message.retryable !== false && (
+                          <button type="button" onClick={() => roomChat.retryMessage(message.temp_id)}
+                            className="rounded-lg bg-white/10 px-3 py-2 text-white">
+                            Retry
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -480,7 +491,8 @@ const PrivateRoom = () => {
                   onFocus={roomChat.startTyping}
                   onBlur={roomChat.stopTyping}
                   placeholder="Send a room message"
-                  className="flex-1 rounded-xl border border-white/10 bg-black/20 px-4 py-3 text-white placeholder:text-gray-500 focus:outline-none focus:border-purple-500"
+                  maxLength={1000}
+                  className="min-w-0 flex-1 rounded-xl border border-white/10 bg-black/20 px-4 py-3 text-white placeholder:text-gray-500 focus:outline-none focus:border-purple-500"
                   data-testid="room-chat-input"
                 />
                 <button

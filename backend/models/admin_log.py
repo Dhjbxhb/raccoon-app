@@ -24,6 +24,8 @@ class AdminActionType(str, Enum):
     DELETE_MESSAGE = "delete_message"
     WARNING_ISSUED = "warning_issued"
     SESSION_TERMINATE = "session_terminate"
+    AUTO_SUSPENSION = "auto_suspension"
+    AUTO_WARNING = "auto_warning"
 
 
 class AdminLog(BaseModel):

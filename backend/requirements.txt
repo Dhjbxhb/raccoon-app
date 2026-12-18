@@ -131,3 +131,9 @@ yarl==1.23.0
 zipp==3.23.0
 rapidfuzz==3.6.1
 firebase_admin==7.5.0
+
+# Local camera nudity check (no-key path); NudeNet model is bundled in the wheel.
+nudenet==3.4.2
+onnxruntime==1.32.0
+opencv-python-headless==5.1.0.95
+flatbuffers==26.12.11

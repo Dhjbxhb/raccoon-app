@@ -1,4 +1,6 @@
+import asyncio
 import os
+import unicodedata
 import re
 import logging
 from bisect import bisect_right
@@ -7,6 +9,8 @@ from threading import Lock
 from time import monotonic
 from typing import Optional, Dict
 from dotenv import load_dotenv
+from openai import AsyncOpenAI
+from services.chat_moderation import check_message, has_profanity
 
 load_dotenv()
 
@@ -15,9 +19,9 @@ logger = logging.getLogger(__name__)
 # Banned words/patterns (basic list - extend as needed)
 BANNED_WORDS = [
     # Explicit content
-    'porn', 'xxx', 'nude', 'naked',
-    # Slurs and hate speech (abbreviated to avoid explicit content)
-    # Add actual terms as needed for production
+    'porn', 'pornography', 'xxx', 'nude', 'nudes', 'naked',
+    # Sexual terms: a message containing these is never shown to the partner.
+    'sex', 'sexual', 'sexting', 'blowjob', 'handjob',
     # Spam patterns
     'click here', 'free money', 'make money fast', 'earn cash',
     # Contact info spam
@@ -27,8 +31,48 @@ BANNED_WORDS = [
 SPAM_PATTERNS = [
     r'https?://\S+',  # URLs
     r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b',  # Emails
-    r'\+?[1-9]\d{1,14}',  # Phone numbers (E.164 format)
+    r'(?<!\w)\+?[1-9]\d{6,14}(?!\w)',  # Phone-like numbers, not ages or scores
 ]
+
+# High-specificity phrases can be rejected locally. Broader signals below
+# only request a contextual review and never establish a violation alone.
+DIRECT_VIOLATIONS = {
+    'threat': re.compile(
+        r"\b(?:i(?:'ll| will| am going to)|i'm going to|i'm gonna|gonna|going to|we will|we'll)\s+"
+        r"(?:find you and |come and )?(?:kill you|stab you|shoot you|break your (?:arms?|legs?|neck))\b"
+    r"|\b(?:kill yourself|kys)\b"
+        r"|\b(?:tumhe|tumhein|tujhe|tumko|tujh ko)\s+(?:jaan se )?maar (?:dunga|doonga|dungi)\b"
+    ),
+    'sexual_harassment': re.compile(
+        r"\b(?:send|show) (?:me )?(?:your )?(?:nudes|(?:explicit|nude|naked) (?:photos?|pics?|videos?))\b"
+    ),
+    'hate': re.compile(
+        r"\b(?:religion|ethnicity|race|nationality)\b.{0,60}\b(?:subhuman|should be killed)\b"
+    ),
+}
+REVIEW_SIGNAL = re.compile(
+    r"\b(?:kill|hurt|harm|stab|shoot|beat up|choke|attack|murder|threaten|harass|harassing|"
+    r"violent|bloodshed|torture|burn|slaughter|rape|assault|racist|inferior|"
+    r"subhuman|vermin|exterminate|go die|deserve to die|worthless|idiots?|moron|loser|"
+    r"explicit|sexual|sex|strip|intimate|undress|blackmail|private (?:pics?|photos?|videos?)|"
+    r"bewakoof|bewaqoof|jahil|kameena|kamina|harami|gadha|pagal|maar|mar dunga|jaan se|"
+    r"goli mar|khatam kar dunga|dhamki|nafrat|badtameez|bakwas|"
+    r"nangi|nanga|gandi (?:pics?|photos?))\b"
+    r"|\b(?:break|smash|cut) (?:your|his|her|their)\b"
+    r"|\b(?:hate|death to|wipe out|banish) (?:all |every |your |those )?\w+"
+)
+
+
+def review_text(text: str) -> str:
+    text = unicodedata.normalize('NFKC', text).casefold().replace('\u2019', "'")
+    text = re.sub(r'[\u200b-\u200d\ufeff]', '', text)
+    return re.sub(r"[^\w']+|_", ' ', text).strip()
+
+
+# Explicit-content terms are confirmed violations. Spam terms are not.
+EXPLICIT_WORDS = {'porn', 'pornography', 'xxx', 'nude', 'nudes', 'naked',
+                  'sex', 'sexual', 'sexting', 'blowjob', 'handjob'}
+
 
 class ModerationResult:
     def __init__(
@@ -37,13 +81,16 @@ class ModerationResult:
         reason: Optional[str] = None,
         confidence: float = 0.0,
         flagged_content: Optional[str] = None,
-        action: str = "allow"  # allow, warn, block
+        action: str = "allow",  # allow, warn, block
+        violation: Optional[str] = None  # confirmed safety category; drives enforcement
     ):
         self.is_flagged = is_flagged
         self.reason = reason
         self.confidence = confidence
         self.flagged_content = flagged_content
         self.action = action
+        self.violation = violation
+        self.filtered_text: Optional[str] = None
 
     def to_dict(self) -> Dict:
         return {
@@ -64,13 +111,14 @@ class RuleBasedModeration:
         text_lower = text.lower()
         
         for word in BANNED_WORDS:
-            if word in text_lower:
+            if re.search(r'\b' + re.escape(word) + r'\b', text_lower):
                 return ModerationResult(
                     is_flagged=True,
                     reason="banned_word",
                     confidence=1.0,
                     flagged_content=word,
-                    action="block"
+                    action="block",
+                    violation="sexual_content" if word in EXPLICIT_WORDS else None
                 )
         
         return ModerationResult(is_flagged=False)
@@ -130,70 +178,53 @@ class RuleBasedModeration:
         return ModerationResult(is_flagged=False)
 
 
+MODERATION_MODEL = "omni-moderation-latest"
+AI_TIMEOUT_SECONDS = 6
+# Confirmed-violation categories from the Phase 2 plan (sexual, harassment, hate, violence).
+VIOLATION_FIELDS = (
+    'sexual', 'sexual_minors', 'harassment', 'harassment_threatening',
+    'hate', 'hate_threatening', 'violence', 'violence_graphic',
+)
+
+
 class AIModeration:
-    """AI-powered content moderation using OpenAI"""
-    
+    """Text moderation through OpenAI's free moderation endpoint.
+
+    Disabled (and inert) when OPENAI_API_KEY is not set. Callers treat a disabled
+    check as 'no AI signal' and rely on the rule-based checks.
+    """
+
     def __init__(self):
-        self.api_key = os.environ.get("EMERGENT_LLM_KEY")
+        self.api_key = os.environ.get("OPENAI_API_KEY")
         self.enabled = bool(self.api_key)
-    
+        self._client = (
+            AsyncOpenAI(api_key=self.api_key, timeout=AI_TIMEOUT_SECONDS, max_retries=0)
+            if self.enabled else None
+        )
+
     async def moderate(self, text: str) -> ModerationResult:
-        """Use AI to moderate content"""
         if not self.enabled:
             return ModerationResult(is_flagged=False, reason="ai_disabled")
-        
+
         try:
-            from emergentintegrations.llm.openai import OpenAIChat, OpenAIMessage
-            
-            chat = OpenAIChat(api_key=self.api_key)
-            
-            system_prompt = """You are a content moderation assistant. Analyze the following message for:
-1. Explicit or adult content
-2. Hate speech or discrimination
-3. Harassment or bullying
-4. Violence or threats
-5. Spam or scam attempts
-6. Personal information sharing
-
-Respond with a JSON object:
-{
-    "is_flagged": true/false,
-    "reason": "category if flagged or null",
-    "confidence": 0.0-1.0,
-    "action": "allow", "warn", or "block"
-}
-
-Be lenient with casual conversation but strict with clear violations."""
-
-            response = await chat.chat(
-                messages=[
-                    OpenAIMessage(role="system", content=system_prompt),
-                    OpenAIMessage(role="user", content=f"Moderate this message: \"{text}\"")
-                ],
-                model="gpt-4o-mini",
-                temperature=0.1
+            response = await asyncio.wait_for(
+                self._client.moderations.create(model=MODERATION_MODEL, input=text),
+                timeout=AI_TIMEOUT_SECONDS + 2,
             )
-            
-            # Parse response
-            import json
-            content = response.content.strip()
-            
-            # Try to extract JSON from response
-            if '{' in content and '}' in content:
-                json_str = content[content.find('{'):content.rfind('}')+1]
-                result = json.loads(json_str)
-                
+            result = response.results[0]
+            if not result.flagged:
+                return ModerationResult(is_flagged=False)
+            categories = result.categories.model_dump()
+            hits = [name for name, hit in categories.items() if hit is True]
+            violation = next((name for name in VIOLATION_FIELDS if name in hits), None)
+            if violation:
                 return ModerationResult(
-                    is_flagged=result.get("is_flagged", False),
-                    reason=result.get("reason"),
-                    confidence=result.get("confidence", 0.5),
-                    action=result.get("action", "allow")
+                    True, reason=violation, confidence=1.0, action="block", violation=violation
                 )
-            
-            return ModerationResult(is_flagged=False)
-            
+            # Flagged for a category outside the confirmed list (for example self-harm): advisory only.
+            return ModerationResult(True, reason=hits[0] if hits else "other", action="warn")
         except Exception as e:
-            logger.error(f"AI moderation error: {e}")
+            logger.error("AI moderation unavailable (%s)", type(e).__name__)
             return ModerationResult(is_flagged=False, reason="ai_error")
 
 
@@ -258,32 +289,43 @@ class ContentModerator:
         if rate_result.is_flagged:
             return rate_result
         
-        # 2. Rule-based checks (fast)
+        normalized = review_text(text)
+        for reason, pattern in DIRECT_VIOLATIONS.items():
+            if pattern.search(normalized):
+                return ModerationResult(True, reason=reason, action="block", violation=reason)
+
+        # Check original text before masking. Never send a masked substitute to AI.
+        banned = self.rule_based.check_banned_words(normalized)
+        if banned.is_flagged:
+            return banned
+
+        clean, filtered, filter_reason = check_message(text)
         checks = [
-            self.rule_based.check_banned_words(text),
             self.rule_based.check_spam_patterns(text),
             self.rule_based.check_repetition(text),
             self.rule_based.check_caps_ratio(text),
         ]
-        
-        for result in checks:
-            if result.is_flagged and result.action == "block":
-                return result
-        
-        # Collect warnings
-        warnings = [r for r in checks if r.is_flagged]
-        
-        # 3. AI moderation for flagged/suspicious content
-        if use_ai and (warnings or len(text) > 100):
+        warning = next((r for r in checks if r.is_flagged), None)
+        if not clean:
+            warning = ModerationResult(True, reason=filter_reason, action="warn")
+
+        # Keep the existing long-message review and add short contextual signals.
+        needs_review = warning or REVIEW_SIGNAL.search(normalized) or len(text) > 100
+        if use_ai and needs_review:
             ai_result = await self.ai_moderation.moderate(text)
+            if not ai_result.is_flagged and ai_result.reason == "ai_error":  # fail closed on outage only
+                return ModerationResult(False, reason="moderation_unavailable", action="retry")
             if ai_result.is_flagged:
-                return ai_result
-        
-        # Return warning if any, otherwise allow
-        if warnings:
-            return warnings[0]
-        
-        return ModerationResult(is_flagged=False, action="allow")
+                if ai_result.action == "block":
+                    return ai_result
+                warning = ai_result
+
+        result = warning or ModerationResult(False)
+        if not clean:
+            result.filtered_text = filtered
+        if has_profanity(text):
+            result.violation = "profanity"
+        return result
 
 
 # Global instance

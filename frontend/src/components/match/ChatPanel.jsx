@@ -56,11 +56,12 @@ const MessageRows = memo(function MessageRows({ messages, currentUserId, onRetry
             )}
 
             {/* Retry button for failed messages */}
-            {isFailed && isOwn && (
+            {isFailed && isOwn && msg.retryable !== false && (
               <button
                 onClick={() => onRetryMessage?.(msg.temp_id)}
                 className="chat-panel__retry"
                 title="Retry sending"
+                aria-label="Retry sending"
                 data-testid={`retry-${index}`}
               >
                 <RefreshCw size={14} />

@@ -1,0 +1,10 @@
+{
+  "name": "raccoon-nsfwjs-benchmark",
+  "private": true,
+  "scripts": { "build": "node build.cjs" },
+  "dependencies": {
+    "@tensorflow/tfjs": "^4.0.0",
+    "buffer": "6.0.3",
+    "nsfwjs": "4.4.0"
+  }
+}

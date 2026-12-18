@@ -146,7 +146,6 @@ export const useChat = (socket, sessionId, currentUserId, contextType = 'match')
     console.log('=== MESSAGE CONFIRMED ===');
     console.log('message_id:', message.message_id);
     console.log('temp_id:', message.temp_id);
-    console.log('content:', message.content?.substring(0, 30));
     
     // Update the pending message with confirmed data
     updatePendingMessage(message.temp_id, {
@@ -163,7 +162,6 @@ export const useChat = (socket, sessionId, currentUserId, contextType = 'match')
     console.log('message_id:', message.message_id);
     console.log('sender_id:', message.sender_id);
     console.log('currentUserId:', currentUserId);
-    console.log('content:', message.content?.substring(0, 30));
     
     // Don't add if this is our own message (handled by message_confirmed)
     if (message.sender_id === currentUserId) {
@@ -181,11 +179,11 @@ export const useChat = (socket, sessionId, currentUserId, contextType = 'match')
   const handleMessageFailed = useCallback((data) => {
     if (!mountedRef.current) return;
     
-    const { temp_id, error } = data;
+    const { temp_id, error, retryable = true } = data;
     
     updatePendingMessage(temp_id, {
       status: MessageStatus.FAILED,
-      error: error
+      error, retryable
     });
     
     console.error('Message failed:', error);
@@ -328,7 +326,6 @@ export const useChat = (socket, sessionId, currentUserId, contextType = 'match')
     console.log('=== SEND MESSAGE ===');
     console.log('socket:', socket ? 'connected' : 'disconnected');
     console.log('sessionId:', sessionId);
-    console.log('content:', content?.substring(0, 50));
     
     if (!socket || !content.trim() || !sessionId) {
       console.log('BLOCKED: Missing socket, content, or sessionId');
@@ -361,7 +358,7 @@ export const useChat = (socket, sessionId, currentUserId, contextType = 'match')
   // ========== RETRY FAILED MESSAGE ==========
   const retryMessage = useCallback((tempId) => {
     const failed = messages.find(msg => msg.temp_id === tempId && msg.status === MessageStatus.FAILED);
-    if (!socket || !failed || failed.session_id !== sessionId || pendingMessagesRef.current.has(tempId)) return;
+    if (!socket || !failed || failed.retryable === false || failed.session_id !== sessionId || pendingMessagesRef.current.has(tempId)) return;
     updatePendingMessage(tempId, { status: MessageStatus.SENDING, error: null });
     emitPending(failed);
   }, [messages, socket, sessionId, updatePendingMessage, emitPending]);
