@@ -65,3 +65,22 @@ test.each([false, true])('Leave ends the call without skipping and returns to da
     globalThis.IS_REACT_ACT_ENVIRONMENT = previous;
   }
 });
+
+test('a failed call ends the session once and resumes searching', async () => {
+  mockCall.connectionState = 'failed';
+  mockMatch.skipMatch.mockClear();
+  mockCall.endCall.mockClear();
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<Match />));
+    expect(mockMatch.skipMatch).toHaveBeenCalledTimes(1);
+    expect(mockCall.endCall).toHaveBeenCalled();
+    await act(async () => root.render(<Match />));
+    expect(mockMatch.skipMatch).toHaveBeenCalledTimes(1);
+  } finally {
+    mockCall.connectionState = undefined;
+    await act(async () => root.render(null));
+  }
+});

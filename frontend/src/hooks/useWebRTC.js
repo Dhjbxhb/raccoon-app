@@ -10,6 +10,9 @@ function resetVideo(video) {
   }
 }
 
+// How long a disconnected ICE path may recover before the call is ended (PDF section 11).
+export const RECONNECT_GRACE_MS = 8000;
+
 export const useWebRTC = (socket, sessionId, partnerId, autoStart = true, contextType = 'match', mediaMode = 'audio-video') => {
   const [performanceMode, setPerformanceMode] = useState(getAutoPerformanceMode);
   const performanceModeRef = useRef(performanceMode);
@@ -58,6 +61,7 @@ export const useWebRTC = (socket, sessionId, partnerId, autoStart = true, contex
     activeCall.current = null;
     if (call) {
       clearTimeout(call.timeout);
+      clearTimeout(call.reconnectTimer);
       cleanupStream(call.stream);
       call.remoteTracks.forEach((track) => track.stop());
       resetVideo(localVideoRef.current);
@@ -171,6 +175,7 @@ export const useWebRTC = (socket, sessionId, partnerId, autoStart = true, contex
       const state = pc.iceConnectionState;
       if (state === 'connected' || state === 'completed') {
         clearTimeout(call.timeout);
+        clearTimeout(call.reconnectTimer);
         setConnectionState('connected');
         setError(null);
         [localVideoRef.current, remoteVideoRef.current].forEach((video) => {
@@ -180,6 +185,13 @@ export const useWebRTC = (socket, sessionId, partnerId, autoStart = true, contex
         failPeer('Connection failed');
       } else if (state === 'disconnected') {
         setConnectionState('reconnecting');
+        // Give ICE a bounded window to recover; otherwise end the call instead of waiting forever.
+        clearTimeout(call.reconnectTimer);
+        call.reconnectTimer = setTimeout(() => {
+          if (!['connected', 'completed'].includes(pc.iceConnectionState)) {
+            failPeer('Connection lost');
+          }
+        }, RECONNECT_GRACE_MS);
       } else if (state === 'checking') {
         setConnectionState('connecting');
       }

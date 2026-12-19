@@ -2,7 +2,7 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { fetchTurnCredentials } from '../config/webrtcConfig';
 import { applyBitrateConstraints } from '../config/performanceConfig';
-import { useWebRTC } from './useWebRTC';
+import { useWebRTC, RECONNECT_GRACE_MS } from './useWebRTC';
 
 jest.mock('../config/webrtcConfig', () => ({
   getIceServers: () => ({ iceServers: [] }),
@@ -374,4 +374,40 @@ test('explicit End Call also cancels a scheduled auto-start', async () => {
   await render({ autoStart: true });
   act(() => { hook.endCall(); jest.advanceTimersByTime(300); });
   expect(getUserMedia).not.toHaveBeenCalled();
+});
+
+test('a disconnected call that does not recover within the grace period is ended', async () => {
+  jest.useFakeTimers();
+  const stream = mediaStream();
+  getUserMedia.mockResolvedValue(stream);
+  await render();
+  await act(async () => { await hook.startCall(); });
+  const pc = peers[0];
+  pc.iceConnectionState = 'disconnected';
+  act(pc.oniceconnectionstatechange);
+  expect(hook.connectionState).toBe('reconnecting');
+  act(() => { jest.advanceTimersByTime(RECONNECT_GRACE_MS - 1); });
+  expect(hook.connectionState).toBe('reconnecting');
+  act(() => { jest.advanceTimersByTime(1); });
+  expect(hook.connectionState).toBe('failed');
+  expect(hook.error).toBe('Connection lost');
+  expect(pc.close).toHaveBeenCalledTimes(1);
+  expectStopped(stream);
+});
+
+test('a disconnection that recovers inside the grace period keeps the call alive', async () => {
+  jest.useFakeTimers();
+  getUserMedia.mockResolvedValue(mediaStream());
+  await render();
+  await act(async () => { await hook.startCall(); });
+  const pc = peers[0];
+  pc.iceConnectionState = 'disconnected';
+  act(pc.oniceconnectionstatechange);
+  act(() => { jest.advanceTimersByTime(RECONNECT_GRACE_MS / 2); });
+  pc.iceConnectionState = 'connected';
+  act(pc.oniceconnectionstatechange);
+  expect(hook.connectionState).toBe('connected');
+  act(() => { jest.advanceTimersByTime(RECONNECT_GRACE_MS * 2); });
+  expect(hook.connectionState).toBe('connected');
+  expect(pc.close).not.toHaveBeenCalled();
 });

@@ -40,6 +40,9 @@ from services.db_service import (
 )
 from services.game_service import feud_service
 from services.moderation_service import content_moderator
+from services.user_notifier import register_user_notifier
+from services.admin_notifier import register_admin_notifier
+from services.admin_access import AdminAccessError, still_admin, verify_admin_token
 from services.moderation_enforcement import (
     ACTION_WARNING,
     CAMERA_SUSPENDED,
@@ -185,6 +188,47 @@ async def register_socket_handlers(
     accepting_traffic: Callable[[], bool] | None = None,
 ):
     """Register all Socket.IO event handlers"""
+
+    async def _notify_connected_user(user_id: str, event: str, data: dict, disconnect: bool) -> None:
+        owner = active_user_sockets.get(user_id)
+        if owner is None or owner.closing:
+            return
+        await sio.emit(event, data, room=owner.sid)
+        if disconnect:
+            await sio.disconnect(owner.sid)
+
+    register_user_notifier(_notify_connected_user)
+
+    admin_report_subscribers: dict[str, tuple[str, float]] = {}
+
+    async def _notify_admin_subscribers(event: str, data: dict) -> None:
+        for sid, (user_id, issued_at) in list(admin_report_subscribers.items()):
+            if not await still_admin(user_id, issued_at, get_users_collection()):
+                admin_report_subscribers.pop(sid, None)
+                await sio.emit('admin_session_ended', {}, room=sid)
+                continue
+            await sio.emit(event, data, room=sid)
+
+    register_admin_notifier(_notify_admin_subscribers)
+
+    @sio.event
+    async def admin_subscribe_reports(sid, data):
+        """Admin dashboard opts in to realtime report events. Verified server-side each time."""
+        token = data.get('token') if isinstance(data, dict) else None
+        if not isinstance(token, str) or not token:
+            await sio.emit('admin_subscribe_failed', {'detail': 'Missing token'}, room=sid)
+            return
+        try:
+            payload = await verify_admin_token(token, get_users_collection())
+        except AdminAccessError as e:
+            await sio.emit('admin_subscribe_failed', {'detail': e.detail}, room=sid)
+            return
+        except Exception as e:
+            logger.error('Admin subscription check failed (%s)', type(e).__name__)
+            await sio.emit('admin_subscribe_failed', {'detail': 'Admin check unavailable'}, room=sid)
+            return
+        admin_report_subscribers[sid] = (payload['user_id'], token_issued_at(payload))
+        await sio.emit('admin_subscribed', {}, room=sid)
 
     @dataclass
     class RoomMatchAttempt:
@@ -825,6 +869,7 @@ async def register_socket_handlers(
 
     @sio.event
     async def disconnect(sid):
+        admin_report_subscribers.pop(sid, None)
         if connected_sockets.pop(sid, None) is None:
             return
         logger.info(f'Client disconnected: {sid}')

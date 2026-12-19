@@ -2,13 +2,14 @@ from fastapi import APIRouter, Depends, HTTPException, Header, Query, Request
 from pydantic import BaseModel, PositiveInt
 from typing import Optional, List
 from datetime import datetime, timezone, timedelta
-from services.auth_service import AuthService, token_is_current, token_issued_at
 from services.db_service import (
     get_users_collection, get_guests_collection, get_matches_collection, 
     get_messages_collection, get_reports_collection, get_sessions_collection
 )
 from services.admin_log_service import admin_log_service
 from services.ban_service import ban_service
+from services.auth_service import AuthService, token_is_current, token_issued_at  # noqa: F401 (tests patch these via routes.admin)
+from services.admin_access import AdminAccessError, verify_admin_token
 from services.premium_service import premium_service
 from models.admin_log import AdminActionType
 import uuid
@@ -58,31 +59,10 @@ async def get_current_admin(authorization: Optional[str] = Header(None)):
         raise HTTPException(status_code=401, detail="Missing token")
     
     token = authorization.replace('Bearer ', '')
-    payload = AuthService.decode_token(token)
-    if not payload:
-        raise HTTPException(status_code=401, detail="Invalid token")
-
-    if payload.get('is_guest'):
-        raise HTTPException(status_code=403, detail="Admin access required")
-
-    users = get_users_collection()
-    admin_user = await users.find_one({'user_id': payload['user_id']}, {'_id': 0})
-
-    if not admin_user:
-        raise HTTPException(status_code=401, detail="Account no longer exists")
-
-    if not token_is_current(token_issued_at(payload), admin_user.get('token_valid_after')):
-        raise HTTPException(status_code=401, detail="Session has been logged out, please sign in again")
-
-    if not admin_user.get('is_admin', False):
-        raise HTTPException(status_code=403, detail="Admin access required")
-
-    if await ban_service.member_ban_active(admin_user):
-        raise HTTPException(status_code=403, detail="Account is banned")
-
-    payload['username'] = admin_user.get('username', 'Admin')
-
-    return payload
+    try:
+        return await verify_admin_token(token, get_users_collection())
+    except AdminAccessError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
 
 # ============================================
 # PREMIUM OVERRIDE ENDPOINTS DISABLED

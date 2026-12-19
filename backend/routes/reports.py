@@ -15,6 +15,7 @@ from datetime import datetime, timezone, timedelta
 from services.auth_service import AuthService
 from services.ban_service import ban_service
 from services.moderation_enforcement import apply_report_threshold
+from services.admin_notifier import notify_admins
 from services.db_service import (
     get_users_collection, 
     get_guests_collection, 
@@ -206,6 +207,13 @@ async def create_report(
         }
     )
     
+    await notify_admins('report_created', {
+        'report_id': report_id,
+        'reason_category': reason_category,
+        'priority': priority,
+        'created_at': now,
+    })
+
     # Rule B: 10 reports within a rolling 2 hours (Phase 2 section 9).
     await apply_report_threshold(data.reported_id, reported_is_guest)
 

@@ -130,7 +130,8 @@ const Match = () => {
     remoteVideoRef,
     localStream,
     remoteStream,
-    endCall
+    endCall,
+    connectionState,
   } = useWebRTC(socket, sessionId, partner?.user_id, true);
 
   // Camera safety check on the partner's incoming video (confirmed server-side).
@@ -682,6 +683,18 @@ const Match = () => {
     skipMatch();
     toast.info('Finding next match...', { duration: 1500 });
   }, [isSkipping, endCall, skipMatch, resetAllGameState]);
+
+  // A failed or unrecoverable call ends the session for both users and resumes searching.
+  const failedCallSessionRef = useRef(null);
+  useEffect(() => {
+    if (connectionState !== 'failed' || state !== 'matched' || !sessionId) return;
+    if (failedCallSessionRef.current === sessionId) return;
+    failedCallSessionRef.current = sessionId;
+    resetAllGameState();
+    endCall();
+    skipMatch();
+    toast.info('Call ended. Finding next match...', { duration: 2000 });
+  }, [connectionState, state, sessionId, endCall, skipMatch, resetAllGameState]);
 
   const handleBlock = useCallback(() => {
     if (window.confirm('Block this user? You won\'t be matched again.')) {

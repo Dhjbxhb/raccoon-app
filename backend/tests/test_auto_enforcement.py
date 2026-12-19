@@ -203,3 +203,42 @@ async def test_report_window_query_and_thirty_minute_suspension(monkeypatch):
     await moderation_enforcement.suspend_for_report_threshold('target', True, 10)
     assert apply.await_args.args[1] == 30
     assert apply.await_args.kwargs == {'is_guest': True}
+
+
+async def test_report_threshold_warns_and_disconnects_connected_user(monkeypatch):
+    apply = AsyncMock(return_value='2999-01-01T00:30:00+00:00')
+    notify = AsyncMock()
+    monkeypatch.setattr(ban_service.ban_service, 'apply_suspension', apply)
+    monkeypatch.setattr(moderation_enforcement.AdminLogService, 'log_action', AsyncMock())
+    monkeypatch.setattr(moderation_enforcement, 'notify_active_user', notify)
+
+    await moderation_enforcement.suspend_for_report_threshold('target', False, 10)
+
+    args, kwargs = notify.await_args
+    assert args[:2] == ('target', 'user_banned')
+    assert args[2]['expires_at'] == '2999-01-01T00:30:00+00:00'
+    assert args[2]['reason'].startswith('Warning:')
+    assert kwargs == {'disconnect': True}
+
+
+async def test_report_threshold_does_not_notify_when_nothing_applied(monkeypatch):
+    notify = AsyncMock()
+    monkeypatch.setattr(ban_service.ban_service, 'apply_suspension', AsyncMock(return_value=None))
+    monkeypatch.setattr(moderation_enforcement.AdminLogService, 'log_action', AsyncMock())
+    monkeypatch.setattr(moderation_enforcement, 'notify_active_user', notify)
+
+    await moderation_enforcement.suspend_for_report_threshold('target', False, 10)
+
+    notify.assert_not_awaited()
+
+
+async def test_notifier_is_a_no_op_until_socket_layer_registers(monkeypatch):
+    from services import user_notifier
+
+    monkeypatch.setattr(user_notifier, '_notifier', None)
+    await user_notifier.notify_active_user('user-1', 'user_banned', {}, disconnect=True)
+
+    sender = AsyncMock()
+    monkeypatch.setattr(user_notifier, '_notifier', sender)
+    await user_notifier.notify_active_user('user-1', 'user_banned', {'a': 1}, disconnect=True)
+    sender.assert_awaited_once_with('user-1', 'user_banned', {'a': 1}, True)

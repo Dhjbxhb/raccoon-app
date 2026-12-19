@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
+import { io } from 'socket.io-client';
 import { 
   ArrowLeft, Shield, Users, Ban, Star, Search, RefreshCcw, 
   AlertTriangle, CheckCircle, XCircle, Crown, Clock, TrendingUp, 
@@ -14,6 +15,7 @@ import AdminActionLogs from '@/components/admin/AdminActionLogs';
 import '@/styles/admin.css';
 
 const API_URL = process.env.REACT_APP_BACKEND_URL;
+const SOCKET_URL = process.env.REACT_APP_BACKEND_URL;
 const getToken = () => localStorage.getItem('raccoon_token');
 
 // Tab components
@@ -372,6 +374,32 @@ const Admin = () => {
         return;
     }
   }, [activeTab, user, cancelRead, fetchDashboard, fetchChartsData, fetchSystemHealth, fetchLiveSessions, fetchUsers, fetchReports, fetchPremiumUsers, fetchMatches]);
+
+  // Realtime new reports: the server verifies the admin token on subscribe and re-checks
+  // admin access on every push. The 30-second refresh remains as a fallback.
+  const activeTabRef = useRef(activeTab);
+  const fetchReportsRef = useRef(fetchReports);
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+    fetchReportsRef.current = fetchReports;
+  }, [activeTab, fetchReports]);
+
+  useEffect(() => {
+    const token = getToken();
+    if (!user?.is_admin || !token || !SOCKET_URL) return undefined;
+
+    const socket = io(SOCKET_URL, {
+      path: '/api/socket.io',
+      transports: ['websocket', 'polling'],
+    });
+    socket.on('connect', () => socket.emit('admin_subscribe_reports', { token }));
+    socket.on('report_created', () => {
+      if (activeTabRef.current === 'reports') fetchReportsRef.current(1);
+    });
+    socket.on('admin_subscribe_failed', () => socket.disconnect());
+    socket.on('admin_session_ended', () => socket.disconnect());
+    return () => socket.disconnect();
+  }, [user]);
 
   // Auto-refresh dashboard every 30 seconds
   useEffect(() => {

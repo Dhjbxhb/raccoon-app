@@ -19,6 +19,7 @@ from models.admin_log import AdminActionType
 from services.admin_log_service import AdminLogService
 from services.ban_service import ban_service
 from services.db_service import get_reports_collection
+from services.user_notifier import notify_active_user
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,21 @@ async def suspend_for_report_threshold(
         trigger='report_threshold',
         details={'report_count': report_count, 'minutes': REPORT_SUSPENSION_MINUTES},
     )
+    if expiry is not None:
+        # Warning and suspension notice for the user (Phase 2 section 9). Disconnects them
+        # if connected; if offline, the stored suspension is shown at their next login.
+        await notify_active_user(
+            reported_id,
+            'user_banned',
+            {
+                'reason': (
+                    f'Warning: your account received {REPORT_THRESHOLD} reports within 2 hours. '
+                    f'It is suspended for {REPORT_SUSPENSION_MINUTES} minutes.'
+                ),
+                'expires_at': expiry,
+            },
+            disconnect=True,
+        )
     return expiry
 
 
