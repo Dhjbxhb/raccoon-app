@@ -24,16 +24,8 @@ const PricingCards = ({
 
   // Format price based on plan type - KEEP EXACT PRICES
   const formatPrice = (price, planType) => {
-    if (planType === 'lifetime') {
-      return { main: `$${price}`, sub: '' };
-    }
-    if (planType === 'yearly') {
-      // $39.99/year = $3.33/month
-      return { main: `$${(price / 12).toFixed(2)}`, sub: '/month' };
-    }
     if (planType === 'quarterly') {
-      // $24.99/3mo = $8.33/month
-      return { main: `$${(price / 3).toFixed(2)}`, sub: '/month' };
+      return { main: `$${price}`, sub: '/3 months' };
     }
     if (planType === 'monthly') {
       return { main: `$${price}`, sub: '/month' };
@@ -47,33 +39,21 @@ const PricingCards = ({
     switch (plan.plan_type) {
       case 'weekly':
         return {
-          billedText: 'Billed weekly',
-          subText: 'Flexible short-term access',
+          billedText: 'One-time payment of $3.99',
+          subText: 'Automatic renewal is off',
           highlight: null
         };
       case 'monthly':
         return {
-          billedText: 'Billed monthly',
-          subText: 'Cancel anytime',
+          billedText: 'One-time payment of $9.99',
+          subText: 'Automatic renewal is off',
           highlight: null
         };
       case 'quarterly':
         return {
-          billedText: 'Billed every 3 months ($24.99)',
-          subText: 'Save 33%',
-          highlight: 'savings'
-        };
-      case 'yearly':
-        return {
-          billedText: 'Billed yearly ($39.99)',
-          subText: 'Best value',
-          highlight: 'best'
-        };
-      case 'lifetime':
-        return {
-          billedText: 'One-time payment',
-          subText: 'Pay once, keep forever',
-          highlight: 'lifetime'
+          billedText: 'One-time payment of $24.99',
+          subText: 'Automatic renewal is off',
+          highlight: null
         };
       default:
         return { billedText: '', subText: '', highlight: null };
