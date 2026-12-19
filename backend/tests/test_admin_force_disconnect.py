@@ -1,3 +1,5 @@
+import os
+os.environ.setdefault('JWT_SECRET_KEY', 'unit-test-only')
 import asyncio
 import os
 from contextlib import asynccontextmanager

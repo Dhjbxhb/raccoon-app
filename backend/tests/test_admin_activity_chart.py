@@ -1,3 +1,5 @@
+import os
+os.environ.setdefault('JWT_SECRET_KEY', 'unit-test-only')
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
