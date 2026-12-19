@@ -47,17 +47,17 @@ const Refund = () => {
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-8">
                 <div className="p-4 bg-white/5 border border-white/10 rounded-xl text-center">
                   <h3 className="font-bold text-lg" style={{ fontFamily: 'Outfit, sans-serif' }}>Weekly</h3>
-                  <p className="text-2xl font-bold text-[#7c3aed]">$2.99</p>
+                  <p className="text-2xl font-bold text-[#7c3aed]">$3.99</p>
                   <p className="text-gray-500 text-sm">per week</p>
                 </div>
                 <div className="p-4 bg-yellow-400/10 border border-yellow-400/30 rounded-xl text-center">
                   <h3 className="font-bold text-lg text-yellow-400" style={{ fontFamily: 'Outfit, sans-serif' }}>Monthly</h3>
-                  <p className="text-2xl font-bold text-yellow-400">$7.99</p>
+                  <p className="text-2xl font-bold text-yellow-400">$9.99</p>
                   <p className="text-gray-500 text-sm">per month</p>
                 </div>
                 <div className="p-4 bg-white/5 border border-white/10 rounded-xl text-center">
                   <h3 className="font-bold text-lg" style={{ fontFamily: 'Outfit, sans-serif' }}>3 Months</h3>
-                  <p className="text-2xl font-bold text-[#7c3aed]">$19.99</p>
+                  <p className="text-2xl font-bold text-[#7c3aed]">$24.99</p>
                   <p className="text-gray-500 text-sm">every 3 months</p>
                 </div>
               </div>

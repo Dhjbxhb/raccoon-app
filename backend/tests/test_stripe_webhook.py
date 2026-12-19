@@ -1,60 +1,131 @@
+import os
+os.environ.setdefault('JWT_SECRET_KEY', 'unit-test-only')
+
 import hashlib
 import hmac
+import json
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import HTTPException
+from pymongo.errors import DuplicateKeyError
+
+from routes import payments
+from models.subscription import get_sale_plan_by_id
 
 
-pytestmark = pytest.mark.unit
-WEBHOOK_PATH = "/api/payments/webhook/stripe"
-SIGNING_SECRET = "webhook-test-secret"
-EVENT = b'{"id":"evt_test","type":"checkout.session.completed","data":{"object":{}}}'
+pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
+
+SECRET = 'whsec_unit_test_only'
+PLAN = get_sale_plan_by_id('monthly_premium')
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("verify_enabled", "secret", "delivery", "expected_status", "expected_detail"),
-    [
-        (False, SIGNING_SECRET, "valid", 503, "Stripe webhook unavailable"),
-        (True, None, "valid", 503, "Stripe webhook unavailable"),
-        (True, SIGNING_SECRET, "missing", 400, "Invalid Stripe webhook"),
-        (True, SIGNING_SECRET, "invalid", 400, "Invalid Stripe webhook"),
-        (True, SIGNING_SECRET, "tampered", 400, "Invalid Stripe webhook"),
-        (True, SIGNING_SECRET, "stale", 400, "Invalid Stripe webhook"),
-        (True, SIGNING_SECRET, "valid", 503, "Stripe webhook processing paused"),
-    ],
-)
-async def test_webhook_containment(
-    monkeypatch, verify_enabled, secret, delivery, expected_status, expected_detail
-):
-    monkeypatch.setenv("JWT_SECRET_KEY", "isolated-webhook-unit-test")
-    from routes import payments
+def _signed(event: dict) -> tuple[bytes, str]:
+    body = json.dumps(event).encode()
+    ts = int(time.time())
+    sig = hmac.new(SECRET.encode(), f'{ts}.'.encode() + body, hashlib.sha256).hexdigest()
+    return body, f't={ts},v1={sig}'
 
-    monkeypatch.setattr(payments, "STRIPE_ENABLED", True)
-    monkeypatch.setattr(payments, "STRIPE_WEBHOOK_VERIFY_ENABLED", verify_enabled)
-    monkeypatch.setattr(payments, "STRIPE_WEBHOOK_SECRET", secret)
-    process_event = AsyncMock()
-    monkeypatch.setattr(payments, "process_stripe_event", process_event)
 
-    timestamp = int(time.time()) - (3600 if delivery == "stale" else 0)
-    signed_payload = str(timestamp).encode() + b"." + EVENT
-    signature = hmac.new(SIGNING_SECRET.encode(), signed_payload, hashlib.sha256).hexdigest()
-    if delivery == "invalid":
-        signature = "invalid"
-    headers = {}
-    if delivery != "missing":
-        headers["Stripe-Signature"] = f"t={timestamp},v1={signature}"
-    body = EVENT + b" " if delivery == "tampered" else EVENT
+def _event(event_id='evt_1', session=None, event_type='checkout.session.completed'):
+    session = session if session is not None else {
+        'id': 'cs_1', 'mode': 'payment', 'payment_status': 'paid', 'currency': 'usd',
+        'amount_total': PLAN.price_cents, 'customer': None,
+        'metadata': {'user_id': 'user-1', 'plan_id': PLAN.plan_id},
+    }
+    return {'id': event_id, 'type': event_type, 'data': {'object': session}}
 
-    app = FastAPI()
-    app.include_router(payments.router, prefix="/api")
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.post(WEBHOOK_PATH, content=body, headers=headers)
 
-    assert response.status_code == expected_status
-    assert response.json() == {"detail": expected_detail}
-    process_event.assert_not_called()
+class _Request:
+    def __init__(self, body, headers):
+        self._body = body
+        self.headers = headers
+
+    async def body(self):
+        return self._body
+
+
+class _Events:
+    def __init__(self, duplicate=False):
+        self.docs = set()
+        self.duplicate = duplicate
+
+    async def insert_one(self, doc):
+        if doc['_id'] in self.docs or self.duplicate:
+            raise DuplicateKeyError('duplicate')
+        self.docs.add(doc['_id'])
+
+    async def delete_one(self, query):
+        self.docs.discard(query['_id'])
+
+
+def _wire(monkeypatch, events=None, grant=None):
+    events = events or _Events()
+    monkeypatch.setattr(payments, 'STRIPE_WEBHOOK_SECRET', SECRET)
+    monkeypatch.setattr(payments, 'get_database', lambda: {'stripe_events': events})
+    grant = grant or AsyncMock(return_value=(True, 'ok', {}))
+    monkeypatch.setattr(payments.subscription_service, 'create_subscription', grant)
+    return events, grant
+
+
+async def test_missing_secret_is_unavailable(monkeypatch):
+    monkeypatch.setattr(payments, 'STRIPE_WEBHOOK_SECRET', None)
+    with pytest.raises(HTTPException) as e:
+        await payments.stripe_webhook(_Request(b'{}', {'Stripe-Signature': 't=1,v1=x'}))
+    assert e.value.status_code == 503
+
+
+async def test_bad_signature_is_rejected(monkeypatch):
+    _wire(monkeypatch)
+    body, _ = _signed(_event())
+    with pytest.raises(HTTPException) as e:
+        await payments.stripe_webhook(_Request(body, {'Stripe-Signature': 't=1,v1=forged'}))
+    assert e.value.status_code == 400
+
+
+async def test_paid_checkout_grants_premium_once_and_duplicates_are_ignored(monkeypatch):
+    events, grant = _wire(monkeypatch)
+    body, sig = _signed(_event())
+    first = await payments.stripe_webhook(_Request(body, {'Stripe-Signature': sig}))
+    second = await payments.stripe_webhook(_Request(body, {'Stripe-Signature': sig}))
+    assert first['status'] == 'granted'
+    assert second['status'] == 'duplicate'
+    grant.assert_awaited_once()
+    assert grant.await_args.kwargs['user_id'] == 'user-1'
+    assert grant.await_args.kwargs['plan_id'] == PLAN.plan_id
+
+
+async def test_unpaid_checkout_grants_nothing(monkeypatch):
+    _, grant = _wire(monkeypatch)
+    session = {**_event()['data']['object'], 'payment_status': 'unpaid'}
+    body, sig = _signed(_event(session=session))
+    result = await payments.stripe_webhook(_Request(body, {'Stripe-Signature': sig}))
+    assert result['status'] == 'not_paid'
+    grant.assert_not_awaited()
+
+
+async def test_amount_mismatch_grants_nothing(monkeypatch):
+    _, grant = _wire(monkeypatch)
+    session = {**_event()['data']['object'], 'amount_total': 1}
+    body, sig = _signed(_event(session=session))
+    result = await payments.stripe_webhook(_Request(body, {'Stripe-Signature': sig}))
+    assert result['status'] == 'amount_mismatch'
+    grant.assert_not_awaited()
+
+
+async def test_processing_failure_returns_500_and_releases_the_event_for_retry(monkeypatch):
+    events, _ = _wire(monkeypatch, grant=AsyncMock(side_effect=RuntimeError('db down')))
+    body, sig = _signed(_event('evt_retry'))
+    with pytest.raises(HTTPException) as e:
+        await payments.stripe_webhook(_Request(body, {'Stripe-Signature': sig}))
+    assert e.value.status_code == 500
+    assert 'evt_retry' not in events.docs
+
+
+async def test_second_purchase_while_premium_is_active_needs_review(monkeypatch):
+    _, grant = _wire(monkeypatch, grant=AsyncMock(return_value=(False, 'User already has an active subscription', None)))
+    body, sig = _signed(_event('evt_review'))
+    result = await payments.stripe_webhook(_Request(body, {'Stripe-Signature': sig}))
+    assert result['status'] == 'needs_review'

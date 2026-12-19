@@ -12,14 +12,18 @@ from fastapi import APIRouter, Depends, HTTPException, Header, Request
 from pydantic import BaseModel
 from typing import Optional
 from datetime import datetime, timezone
+import asyncio
+import logging
 import os
 import stripe
+from pymongo.errors import DuplicateKeyError
 
 from services.auth_service import AuthService
 from services.subscription_service import subscription_service
+from services.db_service import get_database
 from models.subscription import (
     SubscriptionCreate, SubscriptionCancel, PaymentProvider,
-    get_active_plans, get_plan_by_id, PremiumStatusResponse
+    get_active_plans, get_plan_by_id, get_sale_plan_by_id, PremiumStatusResponse
 )
 
 router = APIRouter(prefix="/payments", tags=["payments"])
@@ -28,7 +32,9 @@ router = APIRouter(prefix="/payments", tags=["payments"])
 STRIPE_SECRET_KEY = os.environ.get('STRIPE_SECRET_KEY')
 STRIPE_WEBHOOK_SECRET = os.environ.get('STRIPE_WEBHOOK_SECRET')
 STRIPE_ENABLED = bool(STRIPE_SECRET_KEY)
-STRIPE_WEBHOOK_VERIFY_ENABLED = os.environ.get('STRIPE_WEBHOOK_VERIFY_ENABLED') == 'true'
+STRIPE_TIMEOUT_SECONDS = 10
+
+logger = logging.getLogger(__name__)
 
 
 # ============================================
@@ -196,7 +202,7 @@ async def create_subscription(
     Direct premium activation is disabled.
     Users must complete payment through the backend-controlled checkout flow.
     """
-    plan = get_plan_by_id(data.plan_id)
+    plan = get_sale_plan_by_id(data.plan_id)
     if not plan:
         raise HTTPException(status_code=400, detail="Invalid plan selected")
     
@@ -234,46 +240,65 @@ async def create_checkout_session(
     3. Frontend redirects to Stripe-hosted checkout
     4. Stripe sends webhook on success/failure
     """
-    plan = get_plan_by_id(data.plan_id)
+    plan = get_sale_plan_by_id(data.plan_id)
     if not plan:
         raise HTTPException(status_code=400, detail="Invalid plan selected")
     
+    if user.get('is_guest'):
+        raise HTTPException(status_code=403, detail="Create an account to purchase Premium")
+
     if not STRIPE_ENABLED:
         raise HTTPException(
             status_code=503,
             detail="Stripe checkout is not configured. Premium purchases are unavailable in this environment."
         )
-    
-    # When Stripe is configured, create actual checkout session
-    # import stripe
-    # stripe.api_key = STRIPE_SECRET_KEY
-    # 
-    # session = stripe.checkout.Session.create(
-    #     customer_email=user.get('email'),
-    #     payment_method_types=['card'],
-    #     line_items=[{
-    #         'price': plan.stripe_price_id,
-    #         'quantity': 1,
-    #     }],
-    #     mode='subscription' if plan.plan_type != 'lifetime' else 'payment',
-    #     success_url=data.success_url,
-    #     cancel_url=data.cancel_url,
-    #     metadata={
-    #         'user_id': user['user_id'],
-    #         'plan_id': plan.plan_id
-    #     }
-    # )
-    # 
-    # return {
-    #     'success': True,
-    #     'checkout_url': session.url,
-    #     'session_id': session.id
-    # }
-    
-    raise HTTPException(
-        status_code=503,
-        detail="Stripe checkout not yet implemented"
-    )
+
+    if not (_is_allowed_return_url(data.success_url) and _is_allowed_return_url(data.cancel_url)):
+        raise HTTPException(status_code=400, detail="Invalid return URL")
+
+    stripe.api_key = STRIPE_SECRET_KEY
+    try:
+        session = await asyncio.wait_for(
+            asyncio.to_thread(
+                stripe.checkout.Session.create,
+                mode='payment',
+                payment_method_types=['card'],
+                line_items=[{
+                    'price_data': {
+                        'currency': 'usd',
+                        'unit_amount': plan.price_cents,
+                        'product_data': {'name': f'Raccoon Premium - {plan.display_name}'},
+                    },
+                    'quantity': 1,
+                }],
+                success_url=data.success_url,
+                cancel_url=data.cancel_url,
+                client_reference_id=user['user_id'],
+                metadata={'user_id': user['user_id'], 'plan_id': plan.plan_id},
+            ),
+            timeout=STRIPE_TIMEOUT_SECONDS,
+        )
+    except Exception as e:
+        logger.error('Stripe checkout session failed (%s)', type(e).__name__)
+        raise HTTPException(status_code=502, detail="Payment provider unavailable. Please try again.")
+
+    return {'success': True, 'checkout_url': session.url, 'session_id': session.id}
+
+
+def _allowed_return_origins() -> list[str]:
+    origins = [os.environ.get('FRONTEND_URL', '')]
+    origins += [o.strip() for o in os.environ.get('CORS_ORIGINS', '').split(',')]
+    return [o.rstrip('/') for o in origins if o.strip()]
+
+
+def _is_allowed_return_url(url: str) -> bool:
+    """Only send users back to our own site (prevents open redirects)."""
+    if not isinstance(url, str):
+        return False
+    for origin in _allowed_return_origins():
+        if url == origin or (url.startswith(origin) and url[len(origin)] in '/?'):
+            return True
+    return False
 
 
 @router.post("/cancel-subscription")
@@ -356,8 +381,8 @@ async def reactivate_subscription(user = Depends(get_current_user)):
 
 @router.post("/webhook/stripe")
 async def stripe_webhook(request: Request):
-    """Verify deliveries on explicit opt-in while event processing is paused."""
-    if not STRIPE_WEBHOOK_VERIFY_ENABLED or not STRIPE_WEBHOOK_SECRET:
+    """Verify the Stripe signature, then process the event once."""
+    if not STRIPE_WEBHOOK_SECRET:
         raise HTTPException(status_code=503, detail="Stripe webhook unavailable")
 
     signature = request.headers.get("Stripe-Signature")
@@ -365,14 +390,75 @@ async def stripe_webhook(request: Request):
         raise HTTPException(status_code=400, detail="Invalid Stripe webhook")
 
     try:
-        stripe.Webhook.construct_event(
+        event = stripe.Webhook.construct_event(
             await request.body(), signature, STRIPE_WEBHOOK_SECRET
         )
     except (ValueError, stripe.SignatureVerificationError) as exc:
         raise HTTPException(status_code=400, detail="Invalid Stripe webhook") from exc
 
-    # Acknowledge deliveries only once they can be persisted and processed safely.
-    raise HTTPException(status_code=503, detail="Stripe webhook processing paused")
+    try:
+        status = await handle_verified_event(event)
+    except Exception:
+        # 500 makes Stripe retry the event later.
+        raise HTTPException(status_code=500, detail="Event processing failed; Stripe will retry")
+    return {'received': True, 'status': status}
+
+
+async def handle_verified_event(event) -> str:
+    """Process a verified event exactly once. The event id is the idempotency key."""
+    event_id = event['id']
+    if event['type'] != 'checkout.session.completed':
+        return 'ignored'
+
+    events = get_database()['stripe_events']
+    try:
+        await events.insert_one({
+            '_id': event_id,
+            'type': event['type'],
+            'received_at': datetime.now(timezone.utc).isoformat(),
+        })
+    except DuplicateKeyError:
+        return 'duplicate'
+
+    try:
+        return await _grant_checkout_premium(event['data']['object'])
+    except Exception:
+        # Release the marker so Stripe's retry can process this event again.
+        await events.delete_one({'_id': event_id})
+        raise
+
+
+async def _grant_checkout_premium(session: dict) -> str:
+    """Grant Premium only for a paid checkout whose amount matches the plan on sale."""
+    if session.get('mode') != 'payment' or session.get('payment_status') != 'paid':
+        return 'not_paid'
+
+    metadata = session.get('metadata') or {}
+    plan = get_sale_plan_by_id(metadata.get('plan_id', ''))
+    user_id = metadata.get('user_id')
+    if plan is None or not user_id:
+        logger.error('Paid checkout %s has no valid plan or user; not granted', session.get('id'))
+        return 'invalid_metadata'
+
+    if session.get('amount_total') != plan.price_cents or session.get('currency') != 'usd':
+        logger.error('Paid checkout %s amount does not match plan %s; not granted', session.get('id'), plan.plan_id)
+        return 'amount_mismatch'
+
+    success, message, _ = await subscription_service.create_subscription(
+        user_id=user_id,
+        plan_id=plan.plan_id,
+        provider=PaymentProvider.STRIPE,
+        provider_subscription_id=None,
+        provider_customer_id=session.get('customer'),
+        amount_paid=session.get('amount_total', 0),
+    )
+    if success:
+        return 'granted'
+    if message == 'User already has an active subscription':
+        # Paid, but Premium is already active. Needs admin review rather than a silent grant.
+        logger.warning('Paid checkout %s for a user with active Premium needs review', session.get('id'))
+        return 'needs_review'
+    raise RuntimeError(f'Premium grant failed: {message}')
 
 
 async def process_stripe_event(event_type: str, data: dict):

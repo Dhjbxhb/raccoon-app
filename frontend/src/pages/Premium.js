@@ -129,7 +129,7 @@ const Premium = () => {
         },
         body: JSON.stringify({
           plan_id: plan.plan_id,
-          success_url: `${window.location.origin}/premium?success=true`,
+          success_url: `${window.location.origin}/`,
           cancel_url: `${window.location.origin}/premium?cancelled=true`
         })
       });

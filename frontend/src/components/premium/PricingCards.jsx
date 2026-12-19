@@ -32,7 +32,7 @@ const PricingCards = ({
       return { main: `$${(price / 12).toFixed(2)}`, sub: '/month' };
     }
     if (planType === 'quarterly') {
-      // $19.99/3mo = $6.66/month
+      // $24.99/3mo = $8.33/month
       return { main: `$${(price / 3).toFixed(2)}`, sub: '/month' };
     }
     if (planType === 'monthly') {
@@ -59,7 +59,7 @@ const PricingCards = ({
         };
       case 'quarterly':
         return {
-          billedText: 'Billed every 3 months ($19.99)',
+          billedText: 'Billed every 3 months ($24.99)',
           subText: 'Save 33%',
           highlight: 'savings'
         };

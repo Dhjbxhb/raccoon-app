@@ -136,9 +136,9 @@ PREMIUM_PLANS: list[PlanDefinition] = [
     PlanDefinition(
         plan_id="weekly_premium",
         plan_type=PlanType.WEEKLY,
-        display_name="Weekly",
+        display_name="1 Week",
         description="Perfect for trying out premium features",
-        price_cents=499,  # $4.99
+        price_cents=399,  # $3.99
         billing_period_days=7,
         features=[
             "Gender & country filters",
@@ -152,7 +152,7 @@ PREMIUM_PLANS: list[PlanDefinition] = [
     PlanDefinition(
         plan_id="monthly_premium",
         plan_type=PlanType.MONTHLY,
-        display_name="Monthly",
+        display_name="1 Month",
         description="Most popular choice for regular users",
         price_cents=999,  # $9.99
         billing_period_days=30,
@@ -174,7 +174,7 @@ PREMIUM_PLANS: list[PlanDefinition] = [
         plan_type=PlanType.QUARTERLY,
         display_name="3 Months",
         description="Great value for committed users",
-        price_cents=1999,  # $19.99
+        price_cents=2499,  # $24.99
         billing_period_days=90,
         features=[
             "All Monthly features",
@@ -184,7 +184,12 @@ PREMIUM_PLANS: list[PlanDefinition] = [
         sort_order=3,
         savings_percent=33,
         stripe_price_id=None
-    ),
+    )
+]
+
+# Plans no longer sold (PDF Phase 2: exactly three packages; Lifetime removed).
+# Kept only so existing subscriptions can still be read. They are never purchasable.
+LEGACY_PLANS: list[PlanDefinition] = [
     PlanDefinition(
         plan_id="yearly_premium",
         plan_type=PlanType.YEARLY,
@@ -223,7 +228,15 @@ PREMIUM_PLANS: list[PlanDefinition] = [
 
 
 def get_plan_by_id(plan_id: str) -> Optional[PlanDefinition]:
-    """Get a plan definition by its ID"""
+    """Get a plan definition by its ID, including legacy plans for reading existing subscriptions"""
+    for plan in PREMIUM_PLANS + LEGACY_PLANS:
+        if plan.plan_id == plan_id and plan.is_active:
+            return plan
+    return None
+
+
+def get_sale_plan_by_id(plan_id: str) -> Optional[PlanDefinition]:
+    """Get a plan only if it is currently for sale. Use for every purchase path."""
     for plan in PREMIUM_PLANS:
         if plan.plan_id == plan_id and plan.is_active:
             return plan
