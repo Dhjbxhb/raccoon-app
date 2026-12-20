@@ -150,7 +150,9 @@ class SubscriptionService:
         provider: PaymentProvider = PaymentProvider.STRIPE,
         provider_subscription_id: Optional[str] = None,
         provider_customer_id: Optional[str] = None,
-        amount_paid: int = 0
+        amount_paid: int = 0,
+        card_brand: Optional[str] = None,
+        card_last4: Optional[str] = None
     ) -> Tuple[bool, str, Optional[Dict]]:
         """
         Create a new subscription for a user.
@@ -194,6 +196,8 @@ class SubscriptionService:
             'amount_paid': amount_paid or plan.price_cents,
             'currency': plan.currency,
             'auto_renew': plan.plan_type != PlanType.LIFETIME,
+            'card_brand': card_brand,
+            'card_last4': card_last4,
             'created_at': now.isoformat(),
             'updated_at': now.isoformat()
         }

@@ -4,7 +4,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
 import {
   ArrowLeft, User, Mail, Globe, Calendar, Star, Shield,
-  Settings, LogOut, Crown, Camera, Pencil, Check, X, Loader2
+  Settings, LogOut, Crown, Camera, Pencil, Check, X, Loader2, CreditCard
 } from 'lucide-react';
 import SpaceBackground from '@/components/background/SpaceBackground';
 import { Avatar, AvatarImage, AvatarFallback } from '@/components/ui/avatar';
@@ -32,6 +32,8 @@ const Profile = () => {
   const [usernameDraft, setUsernameDraft] = useState('');
   const [savingUsername, setSavingUsername] = useState(false);
   const [usernameError, setUsernameError] = useState('');
+  const [billing, setBilling] = useState(null);
+  const [billingLoading, setBillingLoading] = useState(false);
   const heartbeatRef = useRef(null);
   const avatarInputRef = useRef(null);
 
@@ -63,6 +65,23 @@ const Profile = () => {
 
     fetchFullData();
 
+    // Fetch billing details (plan, amount, card on file) for non-guest users
+    if (!isGuest()) {
+      (async () => {
+        try {
+          const response = await fetch(`${API_URL}/api/payments/subscription`, {
+            headers: { Authorization: `Bearer ${token}` }
+          });
+          if (response.ok) {
+            const data = await readJsonSafe(response);
+            setBilling(data?.subscription || null);
+          }
+        } catch (error) {
+          console.error('Failed to fetch billing details:', error);
+        }
+      })();
+    }
+
     // Start heartbeat for time tracking
     const sendHeartbeat = async () => {
       try {
@@ -83,11 +102,40 @@ const Profile = () => {
         clearInterval(heartbeatRef.current);
       }
     };
-  }, [user, navigate, token, authLoading]);
+  }, [user, navigate, token, authLoading, isGuest]);
 
   const handleLogout = async () => {
     await logout();
     navigate('/');
+  };
+
+  const handleManageBilling = async () => {
+    setBillingLoading(true);
+    try {
+      const response = await fetch(`${API_URL}/api/payments/billing-portal`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ return_url: window.location.href })
+      });
+      const data = await readJsonSafe(response);
+      if (response.ok && data?.portal_url) {
+        window.location.href = data.portal_url;
+        return;
+      }
+      if (response.status === 404) {
+        toast.error('No billing history found yet. Buy Premium first to manage your card.');
+      } else {
+        toast.error(data?.detail || 'Could not open billing portal. Please try again.');
+      }
+    } catch (error) {
+      console.error('Failed to open billing portal:', error);
+      toast.error('Could not open billing portal. Please try again.');
+    } finally {
+      setBillingLoading(false);
+    }
   };
 
   if (!user) return null;
@@ -455,6 +503,67 @@ const Profile = () => {
               </p>
             )}
           </div>
+
+          {/* Billing Details */}
+          {!isGuest() && (
+            <div
+              className="p-6 bg-white/5 backdrop-blur-xl border border-white/10 rounded-2xl mb-8"
+              data-testid="billing-details-card"
+            >
+              <h3 className="text-lg font-bold mb-4 flex items-center gap-2" style={{ fontFamily: 'Outfit, sans-serif' }}>
+                <CreditCard size={20} className="text-gray-400" />
+                Billing
+              </h3>
+
+              {billing ? (
+                <div className="space-y-2 text-sm text-gray-300">
+                  <div className="flex items-center justify-between">
+                    <span className="text-gray-500">Plan</span>
+                    <span>{billing.plan_name || billing.plan_type}</span>
+                  </div>
+                  {typeof billing.amount_paid === 'number' && (
+                    <div className="flex items-center justify-between">
+                      <span className="text-gray-500">Amount paid</span>
+                      <span>${(billing.amount_paid / 100).toFixed(2)} {(billing.currency || 'usd').toUpperCase()}</span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between">
+                    <span className="text-gray-500">Started</span>
+                    <span>{formatDate(billing.start_date)}</span>
+                  </div>
+                  {billing.expiry_date && (
+                    <div className="flex items-center justify-between">
+                      <span className="text-gray-500">Expires</span>
+                      <span>{formatDate(billing.expiry_date)}</span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between">
+                    <span className="text-gray-500">Card used</span>
+                    <span>
+                      {billing.card_brand && billing.card_last4
+                        ? `${billing.card_brand.charAt(0).toUpperCase()}${billing.card_brand.slice(1)} •••• ${billing.card_last4}`
+                        : 'Not available'}
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-sm text-gray-500">No billing history yet. Purchase Premium to see your billing details here.</p>
+              )}
+
+              <button
+                onClick={handleManageBilling}
+                disabled={billingLoading}
+                className="mt-5 w-full py-3 bg-white/10 hover:bg-white/15 rounded-xl text-sm font-medium transition-all flex items-center justify-center gap-2 disabled:opacity-60"
+                data-testid="manage-billing-btn"
+              >
+                {billingLoading ? <Loader2 size={16} className="animate-spin" /> : <CreditCard size={16} />}
+                Manage Billing &amp; Card
+              </button>
+              <p className="text-xs text-gray-500 mt-2 text-center">
+                Opens Stripe's secure billing page to view receipts and update your card.
+              </p>
+            </div>
+          )}
 
           {/* Account Details */}
           <div className="p-8 bg-white/5 backdrop-blur-xl border border-white/10 rounded-3xl" data-testid="account-details">

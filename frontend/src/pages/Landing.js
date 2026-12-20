@@ -10,7 +10,7 @@ import { getPostAuthRedirect } from '@/utils/auth';
 
 const Landing = () => {
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, loading } = useAuth();
 
   // Redirect authenticated users appropriately. Skipped for users who still
   // need to verify their email, so pressing Back from that screen lands here
@@ -27,6 +27,20 @@ const Landing = () => {
   const handleStart = () => {
     navigate('/guest');
   };
+
+  // Wait for the auth check to finish before showing the sign-in/landing
+  // content, so an already-logged-in user (e.g. returning from checkout)
+  // isn't briefly shown this page before being redirected to their dashboard.
+  if (loading) {
+    return (
+      <div className="min-h-screen text-white relative flex items-center justify-center">
+        <SpaceBackground intensity="minimal" showNebula={true} showShootingStars={true} />
+        <div className="relative z-10 flex flex-col items-center">
+          <div className="w-8 h-8 border-2 border-[#7c3aed] border-t-transparent rounded-full animate-spin" />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen flex flex-col relative overflow-hidden">

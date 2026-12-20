@@ -72,11 +72,13 @@ class Subscription(BaseModel):
     provider: PaymentProvider = PaymentProvider.STRIPE
     provider_subscription_id: Optional[str] = None  # Stripe subscription ID
     provider_customer_id: Optional[str] = None  # Stripe customer ID
-    
+
     # Billing
     amount_paid: int = 0  # In cents
     currency: str = "usd"
     auto_renew: bool = True
+    card_brand: Optional[str] = None  # e.g. "visa" - never the card number
+    card_last4: Optional[str] = None  # last 4 digits only
     
     # Metadata
     created_at: str = None

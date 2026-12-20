@@ -40,6 +40,9 @@ async def test_checkout_creates_a_one_time_session_for_the_plan_price(stripe_on)
     assert kwargs['mode'] == 'payment'
     assert kwargs['line_items'][0]['price_data']['unit_amount'] == PLAN.price_cents
     assert kwargs['metadata'] == {'user_id': 'user-1', 'plan_id': PLAN.plan_id}
+    # A Stripe Customer must be created for every purchase, so the billing
+    # portal and receipt history work afterwards.
+    assert kwargs['customer_creation'] == 'always'
 
 
 async def test_guests_cannot_buy_premium(stripe_on):

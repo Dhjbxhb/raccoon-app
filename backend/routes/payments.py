@@ -149,7 +149,11 @@ async def get_current_subscription(user = Depends(get_current_user)):
             'start_date': subscription['start_date'],
             'expiry_date': subscription.get('expiry_date'),
             'auto_renew': subscription.get('auto_renew', False),
-            'cancelled_at': subscription.get('cancelled_at')
+            'cancelled_at': subscription.get('cancelled_at'),
+            'amount_paid': subscription.get('amount_paid'),
+            'currency': subscription.get('currency'),
+            'card_brand': subscription.get('card_brand'),
+            'card_last4': subscription.get('card_last4')
         }
     }
 
@@ -168,11 +172,59 @@ async def get_subscription_history(user = Depends(get_current_user)):
                 'start_date': s['start_date'],
                 'expiry_date': s.get('expiry_date'),
                 'amount_paid': s.get('amount_paid', 0) / 100,  # Convert to dollars
+                'currency': s.get('currency', 'usd'),
+                'card_brand': s.get('card_brand'),
+                'card_last4': s.get('card_last4'),
                 'created_at': s['created_at']
             }
             for s in history
         ]
     }
+
+
+class BillingPortalRequest(BaseModel):
+    return_url: str
+
+
+@router.post("/billing-portal")
+async def create_billing_portal_session(
+    data: BillingPortalRequest,
+    user = Depends(get_current_user)
+):
+    """
+    Open Stripe's hosted Billing Portal, where the user can view receipts
+    and manage the payment method saved on their Stripe customer record.
+    Requires the Customer Portal to be activated in the Stripe Dashboard.
+    """
+    if not STRIPE_ENABLED:
+        raise HTTPException(status_code=503, detail="Billing is not configured.")
+
+    if not _is_allowed_return_url(data.return_url):
+        raise HTTPException(status_code=400, detail="Invalid return URL")
+
+    history = await subscription_service.get_subscription_history(user['user_id'], limit=20)
+    customer_id = next(
+        (s.get('provider_customer_id') for s in history if s.get('provider_customer_id')),
+        None
+    )
+    if not customer_id:
+        raise HTTPException(status_code=404, detail="No billing account found for this user.")
+
+    stripe.api_key = STRIPE_SECRET_KEY
+    try:
+        portal_session = await asyncio.wait_for(
+            asyncio.to_thread(
+                stripe.billing_portal.Session.create,
+                customer=customer_id,
+                return_url=data.return_url,
+            ),
+            timeout=STRIPE_TIMEOUT_SECONDS,
+        )
+    except Exception as e:
+        logger.error('Stripe billing portal session failed (%s)', type(e).__name__)
+        raise HTTPException(status_code=502, detail="Billing portal unavailable. Please try again.")
+
+    return {'success': True, 'portal_url': portal_session.url}
 
 
 # ============================================
@@ -263,6 +315,7 @@ async def create_checkout_session(
                 stripe.checkout.Session.create,
                 mode='payment',
                 payment_method_types=['card'],
+                customer_creation='always',
                 line_items=[{
                     'price_data': {
                         'currency': 'usd',
@@ -428,6 +481,33 @@ async def handle_verified_event(event) -> str:
         raise
 
 
+async def _get_checkout_card_details(session: dict) -> tuple[Optional[str], Optional[str]]:
+    """Best-effort lookup of the card brand/last4 used for a checkout session.
+
+    Never returns a full card number - Stripe never gives us one. If the
+    lookup fails for any reason, Premium should still be granted, so this
+    swallows errors and returns (None, None) instead of raising.
+    """
+    payment_intent_id = session.get('payment_intent')
+    if not payment_intent_id:
+        return None, None
+    try:
+        intent = await asyncio.wait_for(
+            asyncio.to_thread(
+                stripe.PaymentIntent.retrieve,
+                payment_intent_id,
+                expand=['payment_method'],
+            ),
+            timeout=STRIPE_TIMEOUT_SECONDS,
+        )
+        payment_method = intent.get('payment_method')
+        card = (payment_method or {}).get('card') or {}
+        return card.get('brand'), card.get('last4')
+    except Exception:
+        logger.warning('Could not fetch card details for checkout %s', session.get('id'))
+        return None, None
+
+
 async def _grant_checkout_premium(session: dict) -> str:
     """Grant Premium only for a paid checkout whose amount matches the plan on sale."""
     if session.get('mode') != 'payment' or session.get('payment_status') != 'paid':
@@ -444,6 +524,8 @@ async def _grant_checkout_premium(session: dict) -> str:
         logger.error('Paid checkout %s amount does not match plan %s; not granted', session.get('id'), plan.plan_id)
         return 'amount_mismatch'
 
+    card_brand, card_last4 = await _get_checkout_card_details(session)
+
     success, message, _ = await subscription_service.create_subscription(
         user_id=user_id,
         plan_id=plan.plan_id,
@@ -451,6 +533,8 @@ async def _grant_checkout_premium(session: dict) -> str:
         provider_subscription_id=None,
         provider_customer_id=session.get('customer'),
         amount_paid=session.get('amount_total', 0),
+        card_brand=card_brand,
+        card_last4=card_last4,
     )
     if success:
         return 'granted'

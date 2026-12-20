@@ -9,7 +9,7 @@ import {
   MessageSquare, Activity, Zap, Eye, Flag, Settings, ChevronDown,
   ChevronUp, Calendar, Globe, Mail, Phone, User, X, Check,
   AlertCircle, FileText, BarChart3, UserX, UserCheck, Loader2,
-  History
+  History, CreditCard, DollarSign
 } from 'lucide-react';
 import AdminActionLogs from '@/components/admin/AdminActionLogs';
 import '@/styles/admin.css';
@@ -24,6 +24,7 @@ const tabs = [
   { id: 'users', label: 'Users', icon: Users },
   { id: 'reports', label: 'Reports', icon: Flag },
   { id: 'premium', label: 'Premium', icon: Crown },
+  { id: 'payments', label: 'Payments', icon: CreditCard },
   { id: 'matches', label: 'Sessions', icon: Zap },
   { id: 'logs', label: 'Audit Log', icon: History },
 ];
@@ -58,7 +59,14 @@ const Admin = () => {
   // Premium state
   const [premiumUsers, setPremiumUsers] = useState([]);
   const [premiumFilter, setPremiumFilter] = useState('active');
-  
+
+  // Payments state
+  const [payments, setPayments] = useState([]);
+  const [paymentsPagination, setPaymentsPagination] = useState({ page: 1, total: 0, pages: 1 });
+  const [paymentsStats, setPaymentsStats] = useState({ total_revenue: 0, total_payments: 0 });
+  const [paymentsFilter, setPaymentsFilter] = useState('all');
+  const [paymentsSearch, setPaymentsSearch] = useState('');
+
   // Matches state
   const [matches, setMatches] = useState([]);
   const [matchesPagination, setMatchesPagination] = useState({ page: 1, total: 0, pages: 1 });
@@ -233,6 +241,21 @@ const Admin = () => {
     readPanel('premium', `premium?filter=${premiumFilter}`, (data) => setPremiumUsers(data.users))
   ), [readPanel, premiumFilter]);
 
+  // Fetch payments
+  const fetchPayments = useCallback((page = 1) => {
+    const params = new URLSearchParams({
+      page: page.toString(),
+      limit: '20',
+      status: paymentsFilter,
+      ...(paymentsSearch && { search: paymentsSearch })
+    });
+    return readPanel('payments', `payments?${params}`, (data) => {
+      setPayments(data.payments);
+      setPaymentsPagination(data.pagination);
+      setPaymentsStats(data.stats);
+    });
+  }, [readPanel, paymentsFilter, paymentsSearch]);
+
   // Fetch matches
   const fetchMatches = useCallback(async (page = 1) => {
     try {
@@ -366,6 +389,9 @@ const Admin = () => {
       case 'premium':
         fetchPremiumUsers();
         return () => cancelRead('premium');
+      case 'payments':
+        fetchPayments();
+        return () => cancelRead('payments');
       case 'matches':
         fetchMatches();
         fetchLiveSessions();
@@ -373,7 +399,7 @@ const Admin = () => {
       default:
         return;
     }
-  }, [activeTab, user, cancelRead, fetchDashboard, fetchChartsData, fetchSystemHealth, fetchLiveSessions, fetchUsers, fetchReports, fetchPremiumUsers, fetchMatches]);
+  }, [activeTab, user, cancelRead, fetchDashboard, fetchChartsData, fetchSystemHealth, fetchLiveSessions, fetchUsers, fetchReports, fetchPremiumUsers, fetchPayments, fetchMatches]);
 
   // Realtime new reports: the server verifies the admin token on subscribe and re-checks
   // admin access on every push. The 30-second refresh remains as a fallback.
@@ -1025,6 +1051,126 @@ const Admin = () => {
                       ))
                     )}
                   </div>
+                </div>
+              )}
+
+              {/* Payments Tab */}
+              {activeTab === 'payments' && (
+                <div className="space-y-4">
+                  {/* Revenue summary */}
+                  <div className="grid grid-cols-2 gap-4">
+                    <div className="p-4 bg-white/[0.02] border border-white/5 rounded-xl flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-green-500/20 flex items-center justify-center">
+                        <DollarSign size={20} className="text-green-400" />
+                      </div>
+                      <div>
+                        <p className="text-sm text-gray-500">Total Revenue</p>
+                        <p className="text-lg font-bold">${(paymentsStats.total_revenue || 0).toFixed(2)}</p>
+                      </div>
+                    </div>
+                    <div className="p-4 bg-white/[0.02] border border-white/5 rounded-xl flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-[#7c3aed]/20 flex items-center justify-center">
+                        <CreditCard size={20} className="text-[#7c3aed]" />
+                      </div>
+                      <div>
+                        <p className="text-sm text-gray-500">Total Purchases</p>
+                        <p className="text-lg font-bold">{paymentsStats.total_payments || 0}</p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Search and Filters */}
+                  <div className="flex flex-col md:flex-row gap-4">
+                    <div className="flex-1 relative">
+                      <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-500" size={18} />
+                      <input
+                        type="text"
+                        placeholder="Search by buyer name, email, or ID..."
+                        value={paymentsSearch}
+                        onChange={(e) => setPaymentsSearch(e.target.value)}
+                        className="w-full bg-white/5 border border-white/10 rounded-xl h-12 pl-12 pr-4 text-white placeholder:text-gray-500 outline-none focus:border-[#7c3aed]/50"
+                      />
+                    </div>
+                    <div className="flex gap-2">
+                      {['all', 'active', 'cancelled', 'expired'].map((filter) => (
+                        <button
+                          key={filter}
+                          onClick={() => setPaymentsFilter(filter)}
+                          className={`px-4 py-2 rounded-xl text-sm font-medium transition-all ${
+                            paymentsFilter === filter
+                              ? 'bg-[#7c3aed] text-white'
+                              : 'bg-white/5 text-gray-400 hover:bg-white/10'
+                          }`}
+                        >
+                          {filter.charAt(0).toUpperCase() + filter.slice(1)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Payments List */}
+                  <div className="space-y-2">
+                    {payments.length === 0 ? (
+                      <div className="text-center py-12 text-gray-500">
+                        <CreditCard size={40} className="mx-auto mb-4 opacity-50" />
+                        <p>No payments found</p>
+                      </div>
+                    ) : (
+                      payments.map((payment) => (
+                        <div
+                          key={payment.payment_id}
+                          className="flex flex-col md:flex-row md:items-center gap-3 p-4 bg-white/[0.02] hover:bg-white/[0.05] rounded-xl transition-all border border-white/5"
+                        >
+                          <div className="w-10 h-10 bg-gradient-to-br from-green-400 to-emerald-600 rounded-full flex items-center justify-center text-sm font-bold text-black shrink-0">
+                            {(payment.username || '?').charAt(0).toUpperCase()}
+                          </div>
+                          <div className="flex-1 min-w-0">
+                            <p className="font-medium truncate">{payment.username || payment.user_id}</p>
+                            <p className="text-sm text-gray-500 truncate">{payment.email || 'No email'}</p>
+                          </div>
+                          <div className="flex-1">
+                            <p className="text-sm font-medium">{payment.plan_name}</p>
+                            <p className="text-sm text-gray-500">
+                              {payment.duration_days ? `${payment.duration_days} days` : 'Lifetime'}
+                              {payment.card_brand && payment.card_last4 && (
+                                <> · {payment.card_brand.charAt(0).toUpperCase() + payment.card_brand.slice(1)} •••• {payment.card_last4}</>
+                              )}
+                            </p>
+                          </div>
+                          <div className="text-right">
+                            <p className="text-sm font-bold text-green-400">${payment.amount.toFixed(2)}</p>
+                            <p className="text-xs text-gray-500">{new Date(payment.created_at).toLocaleDateString()}</p>
+                          </div>
+                          <span className={`px-2 py-1 rounded text-xs shrink-0 ${
+                            payment.status === 'active' ? 'bg-green-500/20 text-green-400' :
+                            payment.status === 'cancelled' ? 'bg-red-500/20 text-red-400' :
+                            'bg-gray-500/20 text-gray-400'
+                          }`}>
+                            {payment.status}
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  {/* Pagination */}
+                  {paymentsPagination.pages > 1 && (
+                    <div className="flex justify-center gap-2 pt-4">
+                      {Array.from({ length: Math.min(paymentsPagination.pages, 5) }, (_, i) => i + 1).map((page) => (
+                        <button
+                          key={page}
+                          onClick={() => fetchPayments(page)}
+                          className={`w-10 h-10 rounded-xl text-sm font-medium transition-all ${
+                            paymentsPagination.page === page
+                              ? 'bg-[#7c3aed] text-white'
+                              : 'bg-white/5 text-gray-400 hover:bg-white/10'
+                          }`}
+                        >
+                          {page}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 

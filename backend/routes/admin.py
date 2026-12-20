@@ -3,8 +3,9 @@ from pydantic import BaseModel, PositiveInt
 from typing import Optional, List
 from datetime import datetime, timezone, timedelta
 from services.db_service import (
-    get_users_collection, get_guests_collection, get_matches_collection, 
-    get_messages_collection, get_reports_collection, get_sessions_collection
+    get_users_collection, get_guests_collection, get_matches_collection,
+    get_messages_collection, get_reports_collection, get_sessions_collection,
+    get_database
 )
 from services.admin_log_service import admin_log_service
 from services.ban_service import ban_service
@@ -12,6 +13,7 @@ from services.auth_service import AuthService, token_is_current, token_issued_at
 from services.admin_access import AdminAccessError, verify_admin_token
 from services.premium_service import premium_service
 from models.admin_log import AdminActionType
+from models.subscription import get_plan_by_id
 import uuid
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -802,6 +804,100 @@ async def get_premium_users(
         'stats': {
             'active': active_premium,
             'expiring_soon': expiring_soon
+        }
+    }
+
+
+@router.get("/payments")
+async def get_payments(
+    admin = Depends(get_current_admin),
+    search: Optional[str] = Query(None),
+    status: Optional[str] = Query("all"),  # all, active, cancelled, expired
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100)
+):
+    """Get a paginated list of Premium purchases, newest first."""
+    db = get_database()
+    subscriptions_collection = db['subscriptions']
+    users_collection = get_users_collection()
+
+    query = {}
+    if status and status != 'all':
+        query['status'] = status
+
+    if search:
+        matching_users = await users_collection.find(
+            {'$or': [
+                {'username': {'$regex': search, '$options': 'i'}},
+                {'email': {'$regex': search, '$options': 'i'}},
+                {'user_id': {'$regex': search, '$options': 'i'}}
+            ]},
+            {'_id': 0, 'user_id': 1}
+        ).to_list(length=500)
+        matching_ids = [u['user_id'] for u in matching_users]
+        if not matching_ids:
+            return {
+                'payments': [],
+                'pagination': {'page': page, 'limit': limit, 'total': 0, 'pages': 0},
+                'stats': {'total_revenue': 0, 'total_payments': 0}
+            }
+        query['user_id'] = {'$in': matching_ids}
+
+    total = await subscriptions_collection.count_documents(query)
+    skip = (page - 1) * limit
+
+    cursor = subscriptions_collection.find(query, {'_id': 0}).sort('created_at', -1).skip(skip).limit(limit)
+    payments = await cursor.to_list(length=limit)
+
+    # Resolve buyer username/email for this page only
+    buyer_ids = list({p['user_id'] for p in payments})
+    buyers_list = await users_collection.find(
+        {'user_id': {'$in': buyer_ids}},
+        {'_id': 0, 'user_id': 1, 'username': 1, 'email': 1}
+    ).to_list(length=len(buyer_ids) or 1)
+    buyers = {u['user_id']: u for u in buyers_list}
+
+    results = []
+    for p in payments:
+        plan = get_plan_by_id(p.get('plan_id', ''))
+        buyer = buyers.get(p['user_id'])
+        results.append({
+            'payment_id': p['subscription_id'],
+            'user_id': p['user_id'],
+            'username': buyer['username'] if buyer else None,
+            'email': buyer['email'] if buyer else None,
+            'plan_id': p.get('plan_id'),
+            'plan_name': plan.display_name if plan else p.get('plan_type'),
+            'duration_days': plan.billing_period_days if plan else None,
+            'amount': (p.get('amount_paid', 0) or 0) / 100,
+            'currency': p.get('currency', 'usd'),
+            'card_brand': p.get('card_brand'),
+            'card_last4': p.get('card_last4'),
+            'provider': p.get('provider'),
+            'status': p.get('status'),
+            'start_date': p.get('start_date'),
+            'expiry_date': p.get('expiry_date'),
+            'created_at': p.get('created_at')
+        })
+
+    # Revenue total across the full filtered set, not just this page
+    revenue_agg = await subscriptions_collection.aggregate([
+        {'$match': query},
+        {'$group': {'_id': None, 'total': {'$sum': '$amount_paid'}}}
+    ]).to_list(length=1)
+    total_revenue = (revenue_agg[0]['total'] / 100) if revenue_agg else 0
+
+    return {
+        'payments': results,
+        'pagination': {
+            'page': page,
+            'limit': limit,
+            'total': total,
+            'pages': (total // limit) + (1 if total % limit else 0)
+        },
+        'stats': {
+            'total_revenue': total_revenue,
+            'total_payments': total
         }
     }
 

@@ -129,3 +129,39 @@ async def test_second_purchase_while_premium_is_active_needs_review(monkeypatch)
     body, sig = _signed(_event('evt_review'))
     result = await payments.stripe_webhook(_Request(body, {'Stripe-Signature': sig}))
     assert result['status'] == 'needs_review'
+
+
+async def test_card_brand_and_last4_are_looked_up_and_granted(monkeypatch):
+    _, grant = _wire(monkeypatch)
+    session = {**_event()['data']['object'], 'payment_intent': 'pi_1'}
+    intent = {'payment_method': {'card': {'brand': 'visa', 'last4': '4242'}}}
+    monkeypatch.setattr(payments.stripe.PaymentIntent, 'retrieve', lambda *a, **k: intent)
+    body, sig = _signed(_event(session=session))
+    result = await payments.stripe_webhook(_Request(body, {'Stripe-Signature': sig}))
+    assert result['status'] == 'granted'
+    assert grant.await_args.kwargs['card_brand'] == 'visa'
+    assert grant.await_args.kwargs['card_last4'] == '4242'
+
+
+async def test_no_payment_intent_grants_premium_without_card_details(monkeypatch):
+    _, grant = _wire(monkeypatch)
+    body, sig = _signed(_event())  # default session has no 'payment_intent' key
+    result = await payments.stripe_webhook(_Request(body, {'Stripe-Signature': sig}))
+    assert result['status'] == 'granted'
+    assert grant.await_args.kwargs['card_brand'] is None
+    assert grant.await_args.kwargs['card_last4'] is None
+
+
+async def test_card_lookup_failure_still_grants_premium(monkeypatch):
+    _, grant = _wire(monkeypatch)
+    session = {**_event()['data']['object'], 'payment_intent': 'pi_err'}
+
+    def _raise(*a, **k):
+        raise RuntimeError('stripe unreachable')
+
+    monkeypatch.setattr(payments.stripe.PaymentIntent, 'retrieve', _raise)
+    body, sig = _signed(_event(session=session))
+    result = await payments.stripe_webhook(_Request(body, {'Stripe-Signature': sig}))
+    assert result['status'] == 'granted'
+    assert grant.await_args.kwargs['card_brand'] is None
+    assert grant.await_args.kwargs['card_last4'] is None
