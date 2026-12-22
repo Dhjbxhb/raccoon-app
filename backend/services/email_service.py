@@ -3,6 +3,7 @@
 import os
 import logging
 from contextvars import ContextVar
+from datetime import datetime
 
 import httpx
 
@@ -160,6 +161,53 @@ async def send_password_reset_email(to_email: str, code: str) -> None:
         logger.debug("Email send accepted (password_reset)")
     else:
         logger.warning("Email send unsuccessful (password_reset)")
+
+
+async def send_premium_confirmation_email(
+    to_email: str,
+    plan_name: str,
+    amount_paid_cents: int,
+    currency: str,
+    expiry_date: str | None,
+) -> None:
+    """Send the thank-you email after a confirmed Premium purchase."""
+    amount_display = f"{amount_paid_cents / 100:.2f} {currency.upper()}"
+    if expiry_date:
+        try:
+            parsed = datetime.fromisoformat(expiry_date)
+            period_line = f"Your Premium is valid until <strong style=\"color:#ffffff !important;\">{parsed.strftime('%B %d, %Y')}</strong>."
+        except ValueError:
+            period_line = "Your Premium is now active."
+    else:
+        period_line = "You now have <strong style=\"color:#ffffff !important;\">lifetime</strong> access to Premium."
+
+    body = f"""
+      <h1 style="font-family:Arial,sans-serif;color:#ffffff !important;font-size:22px;margin:0 0 12px 0;text-align:center;">
+        Thanks for going Premium! 🎉
+      </h1>
+      <p style="text-align:center;margin:0 0 4px 0;color:#d1d5db !important;">
+        Your payment for <strong style="color:#ffffff !important;">{plan_name}</strong> was successful.
+      </p>
+      <div style="text-align:center;margin:24px 0;">
+        <div style="display:inline-block;background-color:rgba(124,58,237,0.15);border:1px solid rgba(124,58,237,0.4);border-radius:12px;padding:16px 36px;">
+          <span style="font-family:Arial,sans-serif;font-size:24px;font-weight:700;color:#ffffff !important;">{amount_display}</span>
+        </div>
+      </div>
+      <p style="text-align:center;margin:0 0 4px 0;color:#d1d5db !important;">{period_line}</p>
+      <p style="text-align:center;font-size:13px;color:#9ca3af !important;margin:0 0 4px 0;">
+        This was a one-time payment. It will not renew automatically.
+      </p>
+      <p style="text-align:center;font-size:13px;color:#9ca3af !important;margin:0;">
+        Questions about your purchase? Reply to our support team any time.
+      </p>
+    """
+    html = _email_wrapper('Thanks for going Premium on Raccoon App', body)
+
+    delivered = await _send_email(to_email, 'Your Raccoon App Premium is active 🦝', html)
+    if delivered:
+        logger.debug("Email send accepted (premium_confirmation)")
+    else:
+        logger.warning("Email send unsuccessful (premium_confirmation)")
 
 
 async def send_verification_email(to_email: str, code: str) -> None:

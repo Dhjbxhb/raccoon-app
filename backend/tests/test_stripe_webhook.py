@@ -70,6 +70,14 @@ def _wire(monkeypatch, events=None, grant=None):
     return events, grant
 
 
+class _Users:
+    def __init__(self, email='buyer@example.com'):
+        self.email = email
+
+    async def find_one(self, query, projection=None):
+        return {'email': self.email} if self.email else None
+
+
 async def test_missing_secret_is_unavailable(monkeypatch):
     monkeypatch.setattr(payments, 'STRIPE_WEBHOOK_SECRET', None)
     with pytest.raises(HTTPException) as e:
@@ -165,3 +173,71 @@ async def test_card_lookup_failure_still_grants_premium(monkeypatch):
     assert result['status'] == 'granted'
     assert grant.await_args.kwargs['card_brand'] is None
     assert grant.await_args.kwargs['card_last4'] is None
+
+
+async def test_premium_confirmation_email_is_sent_once_on_grant(monkeypatch):
+    subscription_data = {
+        'amount_paid': PLAN.price_cents, 'currency': PLAN.currency, 'expiry_date': '2027-01-01T00:00:00+00:00',
+    }
+    _wire(monkeypatch, grant=AsyncMock(return_value=(True, 'ok', subscription_data)))
+    monkeypatch.setattr(payments.subscription_service, 'get_users_collection', lambda: _Users())
+    send_email = AsyncMock()
+    monkeypatch.setattr(payments, 'send_premium_confirmation_email', send_email)
+
+    body, sig = _signed(_event())
+    result = await payments.stripe_webhook(_Request(body, {'Stripe-Signature': sig}))
+
+    assert result['status'] == 'granted'
+    send_email.assert_awaited_once()
+    assert send_email.await_args.kwargs['to_email'] == 'buyer@example.com'
+    assert send_email.await_args.kwargs['plan_name'] == PLAN.display_name
+    assert send_email.await_args.kwargs['amount_paid_cents'] == PLAN.price_cents
+    assert send_email.await_args.kwargs['currency'] == PLAN.currency
+    assert send_email.await_args.kwargs['expiry_date'] == '2027-01-01T00:00:00+00:00'
+
+
+async def test_premium_confirmation_email_not_sent_when_amount_mismatches(monkeypatch):
+    _, grant = _wire(monkeypatch)
+    send_email = AsyncMock()
+    monkeypatch.setattr(payments, 'send_premium_confirmation_email', send_email)
+    session = {**_event()['data']['object'], 'amount_total': 1}
+    body, sig = _signed(_event(session=session))
+    result = await payments.stripe_webhook(_Request(body, {'Stripe-Signature': sig}))
+    assert result['status'] == 'amount_mismatch'
+    send_email.assert_not_awaited()
+
+
+async def test_premium_confirmation_email_not_sent_when_review_is_needed(monkeypatch):
+    _wire(monkeypatch, grant=AsyncMock(return_value=(False, 'User already has an active subscription', None)))
+    send_email = AsyncMock()
+    monkeypatch.setattr(payments, 'send_premium_confirmation_email', send_email)
+    body, sig = _signed(_event('evt_review_no_email'))
+    result = await payments.stripe_webhook(_Request(body, {'Stripe-Signature': sig}))
+    assert result['status'] == 'needs_review'
+    send_email.assert_not_awaited()
+
+
+async def test_premium_is_still_granted_if_the_confirmation_email_fails(monkeypatch):
+    subscription_data = {'amount_paid': PLAN.price_cents, 'currency': PLAN.currency, 'expiry_date': None}
+    _wire(monkeypatch, grant=AsyncMock(return_value=(True, 'ok', subscription_data)))
+    monkeypatch.setattr(payments.subscription_service, 'get_users_collection', lambda: _Users())
+    monkeypatch.setattr(payments, 'send_premium_confirmation_email', AsyncMock(side_effect=RuntimeError('resend down')))
+
+    body, sig = _signed(_event())
+    result = await payments.stripe_webhook(_Request(body, {'Stripe-Signature': sig}))
+
+    assert result['status'] == 'granted'
+
+
+async def test_premium_confirmation_email_skipped_when_user_has_no_email_on_file(monkeypatch):
+    subscription_data = {'amount_paid': PLAN.price_cents, 'currency': PLAN.currency, 'expiry_date': None}
+    _wire(monkeypatch, grant=AsyncMock(return_value=(True, 'ok', subscription_data)))
+    monkeypatch.setattr(payments.subscription_service, 'get_users_collection', lambda: _Users(email=None))
+    send_email = AsyncMock()
+    monkeypatch.setattr(payments, 'send_premium_confirmation_email', send_email)
+
+    body, sig = _signed(_event())
+    result = await payments.stripe_webhook(_Request(body, {'Stripe-Signature': sig}))
+
+    assert result['status'] == 'granted'
+    send_email.assert_not_awaited()

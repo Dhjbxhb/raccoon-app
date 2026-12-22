@@ -21,6 +21,7 @@ from pymongo.errors import DuplicateKeyError
 from services.auth_service import AuthService
 from services.subscription_service import subscription_service
 from services.db_service import get_database
+from services.email_service import send_premium_confirmation_email
 from models.subscription import (
     SubscriptionCreate, SubscriptionCancel, PaymentProvider,
     get_active_plans, get_plan_by_id, get_sale_plan_by_id, PremiumStatusResponse
@@ -508,6 +509,27 @@ async def _get_checkout_card_details(session: dict) -> tuple[Optional[str], Opti
         return None, None
 
 
+async def _send_premium_confirmation(user_id: str, plan, subscription_data: Optional[dict]) -> None:
+    """Best-effort confirmation email. Never raises - a failed send must not undo a grant."""
+    if not subscription_data:
+        return
+    try:
+        users = subscription_service.get_users_collection()
+        user = await users.find_one({'user_id': user_id}, {'email': 1})
+        email = (user or {}).get('email')
+        if not email:
+            return
+        await send_premium_confirmation_email(
+            to_email=email,
+            plan_name=plan.display_name,
+            amount_paid_cents=subscription_data.get('amount_paid', plan.price_cents),
+            currency=subscription_data.get('currency', plan.currency),
+            expiry_date=subscription_data.get('expiry_date'),
+        )
+    except Exception:
+        logger.warning('Could not send Premium confirmation email for user %s', user_id)
+
+
 async def _grant_checkout_premium(session: dict) -> str:
     """Grant Premium only for a paid checkout whose amount matches the plan on sale."""
     if session.get('mode') != 'payment' or session.get('payment_status') != 'paid':
@@ -526,7 +548,7 @@ async def _grant_checkout_premium(session: dict) -> str:
 
     card_brand, card_last4 = await _get_checkout_card_details(session)
 
-    success, message, _ = await subscription_service.create_subscription(
+    success, message, subscription_data = await subscription_service.create_subscription(
         user_id=user_id,
         plan_id=plan.plan_id,
         provider=PaymentProvider.STRIPE,
@@ -537,6 +559,7 @@ async def _grant_checkout_premium(session: dict) -> str:
         card_last4=card_last4,
     )
     if success:
+        await _send_premium_confirmation(user_id, plan, subscription_data)
         return 'granted'
     if message == 'User already has an active subscription':
         # Paid, but Premium is already active. Needs admin review rather than a silent grant.
