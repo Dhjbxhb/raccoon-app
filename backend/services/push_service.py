@@ -6,10 +6,13 @@ triggered it (account creation, Premium grant, a moderation warning, a ban).
 """
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
+import socket
 from typing import Optional
+from urllib.parse import urlparse
 
 from pywebpush import webpush, WebPushException
 
@@ -24,12 +27,49 @@ PUSH_TIMEOUT_SECONDS = 5
 ENABLED = bool(VAPID_PRIVATE_KEY)
 
 
+def _resolve_hostname(hostname: str) -> list:
+    """Blocking DNS resolution, isolated so tests can monkeypatch it."""
+    infos = socket.getaddrinfo(hostname, None)
+    return [info[4][0] for info in infos]
+
+
+def _is_unsafe_address(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    return (
+        ip.is_private or ip.is_loopback or ip.is_link_local
+        or ip.is_reserved or ip.is_multicast or ip.is_unspecified
+    )
+
+
+async def _assert_safe_push_endpoint(endpoint: str) -> None:
+    """Reject anything but a real https push-service URL.
+
+    A client fully controls the `endpoint` it submits, and `webpush()` later
+    POSTs to it directly - without this check a user could point their own
+    "endpoint" at an internal/private address and turn the server into an
+    SSRF proxy against itself.
+    """
+    parsed = urlparse(endpoint)
+    if parsed.scheme != 'https' or not parsed.hostname:
+        raise ValueError('Invalid push subscription')
+    try:
+        addresses = await asyncio.to_thread(_resolve_hostname, parsed.hostname)
+    except socket.gaierror:
+        raise ValueError('Invalid push subscription')
+    if not addresses or any(_is_unsafe_address(addr) for addr in addresses):
+        raise ValueError('Invalid push subscription')
+
+
 async def save_subscription(user_id: str, subscription_info: dict) -> None:
     """Upsert a device's push subscription for a user. One doc per endpoint."""
     endpoint = subscription_info.get('endpoint')
     keys = subscription_info.get('keys') or {}
     if not endpoint or not keys.get('p256dh') or not keys.get('auth'):
         raise ValueError('Invalid push subscription')
+    await _assert_safe_push_endpoint(endpoint)
 
     collection = get_push_subscriptions_collection()
     await collection.update_one(

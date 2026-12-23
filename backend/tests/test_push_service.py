@@ -99,8 +99,39 @@ async def test_save_subscription_rejects_missing_keys():
 async def test_save_subscription_upserts_by_endpoint(monkeypatch):
     collection = _Subscriptions([])
     monkeypatch.setattr(push_service, 'get_push_subscriptions_collection', lambda: collection)
+    monkeypatch.setattr(push_service, '_resolve_hostname', lambda host: ['8.8.8.8'])
     await push_service.save_subscription('user-1', SUB)
     assert collection.docs == [{'endpoint': SUB['endpoint'], 'user_id': 'user-1', 'keys': SUB['keys']}]
+
+
+async def test_save_subscription_rejects_a_non_https_endpoint(monkeypatch):
+    monkeypatch.setattr(push_service, '_resolve_hostname', lambda host: ['8.8.8.8'])
+    sub = {'endpoint': 'http://push.example/abc', 'keys': SUB['keys']}
+    with pytest.raises(ValueError):
+        await push_service.save_subscription('user-1', sub)
+
+
+async def test_save_subscription_rejects_an_endpoint_resolving_to_a_private_ip(monkeypatch):
+    monkeypatch.setattr(push_service, '_resolve_hostname', lambda host: ['169.254.169.254'])
+    with pytest.raises(ValueError):
+        await push_service.save_subscription('user-1', SUB)
+
+
+async def test_save_subscription_rejects_an_endpoint_resolving_to_loopback(monkeypatch):
+    monkeypatch.setattr(push_service, '_resolve_hostname', lambda host: ['127.0.0.1'])
+    with pytest.raises(ValueError):
+        await push_service.save_subscription('user-1', SUB)
+
+
+async def test_save_subscription_rejects_an_unresolvable_host(monkeypatch):
+    import socket as socket_module
+
+    def _raise(host):
+        raise socket_module.gaierror('nope')
+
+    monkeypatch.setattr(push_service, '_resolve_hostname', _raise)
+    with pytest.raises(ValueError):
+        await push_service.save_subscription('user-1', SUB)
 
 
 async def test_remove_subscription_scopes_to_the_given_user(monkeypatch):
