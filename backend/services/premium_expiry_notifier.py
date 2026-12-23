@@ -64,12 +64,18 @@ async def check_premium_expiry() -> None:
 
 
 async def run_premium_expiry_notifier() -> None:
-    """Runs forever until the caller cancels the task (see server.py's lifespan)."""
+    """Runs forever until the caller cancels the task (see server.py's lifespan).
+
+    Sleeps before the first check too: this task is spawned fresh on every
+    app startup (including inside tests that boot the app's lifespan with a
+    mocked database), and a check that fired immediately raced those tests'
+    own database assertions.
+    """
     while True:
+        await asyncio.sleep(CHECK_INTERVAL_SECONDS)
         try:
             await check_premium_expiry()
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception('Premium expiry notifier failed; will retry next interval')
-        await asyncio.sleep(CHECK_INTERVAL_SECONDS)
