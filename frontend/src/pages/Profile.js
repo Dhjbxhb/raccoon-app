@@ -4,12 +4,13 @@ import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
 import {
   ArrowLeft, User, Mail, Globe, Calendar, Star, Shield,
-  Settings, LogOut, Crown, Camera, Pencil, Check, X, Loader2, CreditCard
+  Settings, LogOut, Crown, Camera, Pencil, Check, X, Loader2, CreditCard, Bell, BellOff
 } from 'lucide-react';
 import SpaceBackground from '@/components/background/SpaceBackground';
 import { Avatar, AvatarImage, AvatarFallback } from '@/components/ui/avatar';
 import { getAvatarGradient } from '@/utils/avatarColor';
 import { readJsonSafe } from '@/utils/auth';
+import { isPushSupported, isPushSubscribed, subscribeToPush, unsubscribeFromPush } from '@/services/pushNotifications';
 
 const API_URL = process.env.REACT_APP_BACKEND_URL;
 
@@ -34,6 +35,8 @@ const Profile = () => {
   const [usernameError, setUsernameError] = useState('');
   const [billing, setBilling] = useState(null);
   const [billingLoading, setBillingLoading] = useState(false);
+  const [pushEnabled, setPushEnabled] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
   const heartbeatRef = useRef(null);
   const avatarInputRef = useRef(null);
 
@@ -80,6 +83,11 @@ const Profile = () => {
           console.error('Failed to fetch billing details:', error);
         }
       })();
+    }
+
+    // Reflect the current browser subscription state for non-guest users
+    if (!isGuest() && isPushSupported()) {
+      isPushSubscribed().then(setPushEnabled).catch(() => setPushEnabled(false));
     }
 
     // Start heartbeat for time tracking
@@ -135,6 +143,26 @@ const Profile = () => {
       toast.error('Could not open billing portal. Please try again.');
     } finally {
       setBillingLoading(false);
+    }
+  };
+
+  const handleTogglePush = async () => {
+    setPushBusy(true);
+    try {
+      if (pushEnabled) {
+        await unsubscribeFromPush(token);
+        setPushEnabled(false);
+        toast.success('Notifications turned off.');
+      } else {
+        await subscribeToPush(token);
+        setPushEnabled(true);
+        toast.success('Notifications turned on.');
+      }
+    } catch (error) {
+      console.error('Failed to toggle push notifications:', error);
+      toast.error(error.message || 'Could not update notification settings.');
+    } finally {
+      setPushBusy(false);
     }
   };
 
@@ -562,6 +590,35 @@ const Profile = () => {
               <p className="text-xs text-gray-500 mt-2 text-center">
                 Opens Stripe's secure billing page to view receipts and update your card.
               </p>
+            </div>
+          )}
+
+          {/* Push Notifications */}
+          {!isGuest() && isPushSupported() && (
+            <div
+              className="p-6 bg-white/5 backdrop-blur-xl border border-white/10 rounded-2xl mb-8 flex items-center justify-between gap-4"
+              data-testid="push-notifications-card"
+            >
+              <div className="flex items-center gap-3">
+                {pushEnabled ? <Bell size={20} className="text-[#7c3aed]" /> : <BellOff size={20} className="text-gray-400" />}
+                <div>
+                  <p className="font-bold" style={{ fontFamily: 'Outfit, sans-serif' }}>Notifications</p>
+                  <p className="text-xs text-gray-500">Premium, warnings and account alerts</p>
+                </div>
+              </div>
+              <button
+                onClick={handleTogglePush}
+                disabled={pushBusy}
+                role="switch"
+                aria-checked={pushEnabled}
+                aria-label="Toggle push notifications"
+                data-testid="push-toggle-btn"
+                className={`relative w-12 h-7 rounded-full transition-colors disabled:opacity-60 ${pushEnabled ? 'bg-[#7c3aed]' : 'bg-white/20'}`}
+              >
+                <span
+                  className={`absolute top-1 left-1 w-5 h-5 bg-white rounded-full transition-transform ${pushEnabled ? 'translate-x-5' : 'translate-x-0'}`}
+                />
+              </button>
             </div>
           )}
 

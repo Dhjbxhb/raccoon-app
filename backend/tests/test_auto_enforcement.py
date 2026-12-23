@@ -79,8 +79,10 @@ async def test_ai_block_is_a_violation_but_ai_warn_is_not():
 async def test_violation_suspends_for_ten_minutes(monkeypatch):
     apply = AsyncMock(return_value='2999-01-01T00:10:00+00:00')
     log = AsyncMock()
+    push = AsyncMock()
     monkeypatch.setattr(ban_service.ban_service, 'apply_suspension', apply)
     monkeypatch.setattr(moderation_enforcement.AdminLogService, 'log_action', log)
+    monkeypatch.setattr(moderation_enforcement.push_service, 'send_push', push)
 
     expiry = await moderation_enforcement.suspend_for_violation('user-1', False, 'threat')
 
@@ -89,6 +91,19 @@ async def test_violation_suspends_for_ten_minutes(monkeypatch):
     assert args[:2] == ('user-1', 10)
     assert kwargs == {'is_guest': False}
     assert log.await_args.kwargs['details']['trigger'] == 'confirmed_violation'
+    assert push.await_args.args[0] == 'user-1'
+
+
+async def test_no_push_is_sent_when_the_ban_service_applies_nothing(monkeypatch):
+    monkeypatch.setattr(ban_service.ban_service, 'apply_suspension', AsyncMock(return_value=None))
+    monkeypatch.setattr(moderation_enforcement.AdminLogService, 'log_action', AsyncMock())
+    push = AsyncMock()
+    monkeypatch.setattr(moderation_enforcement.push_service, 'send_push', push)
+
+    expiry = await moderation_enforcement.suspend_for_violation('user-1', False, 'threat')
+
+    assert expiry is None
+    push.assert_not_awaited()
 
 
 def _warning_count(count):
@@ -99,9 +114,11 @@ async def test_first_two_text_violations_are_warnings(monkeypatch):
     for prior in (0, 1):
         log = AsyncMock()
         apply = AsyncMock()
+        push = AsyncMock()
         monkeypatch.setattr(moderation_enforcement.AdminLogService, 'get_collection', lambda p=prior: _warning_count(p))
         monkeypatch.setattr(moderation_enforcement.AdminLogService, 'log_action', log)
         monkeypatch.setattr(ban_service.ban_service, 'apply_suspension', apply)
+        monkeypatch.setattr(moderation_enforcement.push_service, 'send_push', push)
 
         action, expiry, issued = await moderation_enforcement.handle_text_violation('user-1', False, 'threat')
 
@@ -109,6 +126,8 @@ async def test_first_two_text_violations_are_warnings(monkeypatch):
         apply.assert_not_awaited()
         assert log.await_args.kwargs['action_type'] == AdminActionType.AUTO_WARNING
         assert log.await_args.kwargs['details']['trigger'] == 'text_violation'
+        push.assert_awaited_once()
+        assert push.await_args.args[0] == 'user-1'
 
 
 async def test_third_text_violation_suspends_for_ten_minutes(monkeypatch):
@@ -176,14 +195,18 @@ async def test_suspension_retries_when_state_changed_concurrently(monkeypatch):
 async def test_report_threshold_fires_only_on_exactly_ten(monkeypatch, count, applied):
     monkeypatch.setattr(moderation_enforcement, 'count_recent_reports', AsyncMock(return_value=count))
     apply = AsyncMock(return_value='2999-01-01T00:30:00+00:00')
+    push = AsyncMock()
     monkeypatch.setattr(ban_service.ban_service, 'apply_suspension', apply)
     monkeypatch.setattr(moderation_enforcement.AdminLogService, 'log_action', AsyncMock())
+    monkeypatch.setattr(moderation_enforcement, 'notify_active_user', AsyncMock())
+    monkeypatch.setattr(moderation_enforcement.push_service, 'send_push', push)
 
     await moderation_enforcement.apply_report_threshold('target', False)
 
     assert apply.await_count == (1 if applied else 0)
     if applied:
         assert apply.await_args.args[1] == 30
+    assert push.await_count == (1 if applied else 0)
 
 
 async def test_report_window_query_and_thirty_minute_suspension(monkeypatch):

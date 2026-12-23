@@ -7,6 +7,7 @@ Handles ban status checks, temp ban expiry, and ban enforcement across the appli
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Dict, Tuple
 from services.db_service import get_users_collection, get_guests_collection
+from services import push_service
 
 
 class BanService:
@@ -118,7 +119,14 @@ class BanService:
             {id_field: user_id},
             {'$set': update_data, '$unset': {'banned_until': ''}}
         )
-        
+
+        if result.modified_count > 0 and not is_guest:
+            message = (
+                'Your account has been permanently banned.' if ban_type == 'permanent'
+                else f'Your account has been suspended for {duration_hours} hours.'
+            )
+            await push_service.send_push(user_id, 'Account banned', message, tag='account_ban')
+
         return {
             'success': result.modified_count > 0,
             'ban_type': ban_type,

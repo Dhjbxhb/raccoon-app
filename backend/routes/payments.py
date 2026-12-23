@@ -22,6 +22,7 @@ from services.auth_service import AuthService
 from services.subscription_service import subscription_service
 from services.db_service import get_database
 from services.email_service import send_premium_confirmation_email
+from services import push_service
 from models.subscription import (
     SubscriptionCreate, SubscriptionCancel, PaymentProvider,
     get_active_plans, get_plan_by_id, get_sale_plan_by_id, PremiumStatusResponse
@@ -510,24 +511,29 @@ async def _get_checkout_card_details(session: dict) -> tuple[Optional[str], Opti
 
 
 async def _send_premium_confirmation(user_id: str, plan, subscription_data: Optional[dict]) -> None:
-    """Best-effort confirmation email. Never raises - a failed send must not undo a grant."""
+    """Best-effort confirmation email + push. Never raises - a failed send must not undo a grant."""
     if not subscription_data:
         return
     try:
         users = subscription_service.get_users_collection()
         user = await users.find_one({'user_id': user_id}, {'email': 1})
         email = (user or {}).get('email')
-        if not email:
-            return
-        await send_premium_confirmation_email(
-            to_email=email,
-            plan_name=plan.display_name,
-            amount_paid_cents=subscription_data.get('amount_paid', plan.price_cents),
-            currency=subscription_data.get('currency', plan.currency),
-            expiry_date=subscription_data.get('expiry_date'),
-        )
+        if email:
+            await send_premium_confirmation_email(
+                to_email=email,
+                plan_name=plan.display_name,
+                amount_paid_cents=subscription_data.get('amount_paid', plan.price_cents),
+                currency=subscription_data.get('currency', plan.currency),
+                expiry_date=subscription_data.get('expiry_date'),
+            )
     except Exception:
         logger.warning('Could not send Premium confirmation email for user %s', user_id)
+
+    await push_service.send_push(
+        user_id, 'Premium is active! 🎉',
+        f'Thanks for going Premium with {plan.display_name}.',
+        tag='premium_start',
+    )
 
 
 async def _grant_checkout_premium(session: dict) -> str:

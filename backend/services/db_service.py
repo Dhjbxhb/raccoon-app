@@ -154,7 +154,12 @@ class DatabaseService:
             await matches.create_index([("user1_id", 1), ("created_at", -1)])
             await matches.create_index([("user2_id", 1), ("created_at", -1)])
             await matches.create_index("created_at")
-            
+
+            # Push subscriptions collection indexes
+            push_subscriptions = db.push_subscriptions
+            await push_subscriptions.create_index("endpoint", unique=True)
+            await push_subscriptions.create_index("user_id")
+
             cls._indexes_created = True
             logger.info("Database indexes created successfully")
             
@@ -207,3 +212,7 @@ def get_reports_collection():
 def get_sessions_collection():
     db = DatabaseService.get_db()
     return db.sessions
+
+def get_push_subscriptions_collection():
+    db = DatabaseService.get_db()
+    return db.push_subscriptions

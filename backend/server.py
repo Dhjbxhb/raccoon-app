@@ -154,12 +154,18 @@ async def lifespan(app):
         logger.info("Socket.IO handlers registered")
         app.state.performance_monitor = monitor
         sampler = asyncio.create_task(monitor.sample_event_loop()) if monitor else None
+
+        from services.premium_expiry_notifier import run_premium_expiry_notifier
+        expiry_notifier = asyncio.create_task(run_premium_expiry_notifier())
+
         app.state.accepting_traffic = True
         try:
             yield
         finally:
             app.state.accepting_traffic = False
             app.state.performance_monitor = None
+            expiry_notifier.cancel()
+            await asyncio.gather(expiry_notifier, return_exceptions=True)
             if sampler is not None:
                 sampler.cancel()
                 await asyncio.gather(sampler, return_exceptions=True)
@@ -240,6 +246,7 @@ from routes.stats import router as stats_router
 from routes.turn import router as turn_router
 from routes.profile import router as profile_router
 from routes.geo import router as geo_router
+from routes.push import router as push_router
 api_router.include_router(auth_router)
 api_router.include_router(auth_multiple_router)
 api_router.include_router(admin_router)
@@ -249,6 +256,7 @@ api_router.include_router(stats_router)
 api_router.include_router(turn_router)
 api_router.include_router(profile_router)
 api_router.include_router(geo_router)
+api_router.include_router(push_router)
 
 # Basic route
 @api_router.get("/")

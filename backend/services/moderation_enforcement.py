@@ -20,6 +20,7 @@ from services.admin_log_service import AdminLogService
 from services.ban_service import ban_service
 from services.db_service import get_reports_collection
 from services.user_notifier import notify_active_user
+from services import push_service
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,12 @@ async def suspend_for_violation(user_id: str, is_guest: bool, category: str) -> 
         trigger='confirmed_violation',
         details={'category': category, 'minutes': VIOLATION_SUSPENSION_MINUTES},
     )
+    if expiry is not None:
+        await push_service.send_push(
+            user_id, 'Account suspended',
+            f'Your account is suspended for {VIOLATION_SUSPENSION_MINUTES} minutes for a guidelines violation.',
+            tag='moderation_suspension',
+        )
     return expiry
 
 
@@ -92,6 +99,11 @@ async def suspend_for_report_threshold(
             },
             disconnect=True,
         )
+        await push_service.send_push(
+            reported_id, 'Account suspended',
+            f'Your account received {REPORT_THRESHOLD} reports within 2 hours and is suspended for {REPORT_SUSPENSION_MINUTES} minutes.',
+            tag='moderation_suspension',
+        )
     return expiry
 
 
@@ -123,6 +135,11 @@ async def _log_warning(user_id: str, is_guest: bool, trigger: str, category: str
         target_id=user_id,
         target_type='guest' if is_guest else 'user',
         details={'trigger': trigger, 'category': category},
+    )
+    await push_service.send_push(
+        user_id, 'Community guidelines warning',
+        'Your account received a warning. Repeated violations will suspend your account.',
+        tag='moderation_warning',
     )
 
 
@@ -159,6 +176,12 @@ async def handle_camera_violation(user_id: str, is_guest: bool, category: str) -
         trigger='camera_repeat',
         details={'category': category, 'minutes': VIOLATION_SUSPENSION_MINUTES},
     )
+    if expiry is not None:
+        await push_service.send_push(
+            user_id, 'Account suspended',
+            f'Your account is suspended for {VIOLATION_SUSPENSION_MINUTES} minutes for a guidelines violation.',
+            tag='moderation_suspension',
+        )
     return CAMERA_SUSPENDED, expiry, prior + 1
 
 

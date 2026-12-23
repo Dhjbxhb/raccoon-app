@@ -211,7 +211,8 @@ class SubscriptionService:
                 'premium_status': True,
                 'premium_tier': 'premium',
                 'premium_expires_at': expiry_date,
-                'subscription_id': subscription_id
+                'subscription_id': subscription_id,
+                'premium_expiry_notice_sent': False
             }}
         )
         

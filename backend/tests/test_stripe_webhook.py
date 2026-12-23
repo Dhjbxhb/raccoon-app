@@ -229,6 +229,21 @@ async def test_premium_is_still_granted_if_the_confirmation_email_fails(monkeypa
     assert result['status'] == 'granted'
 
 
+async def test_premium_start_push_is_sent_once_on_grant(monkeypatch):
+    subscription_data = {'amount_paid': PLAN.price_cents, 'currency': PLAN.currency, 'expiry_date': None}
+    _wire(monkeypatch, grant=AsyncMock(return_value=(True, 'ok', subscription_data)))
+    monkeypatch.setattr(payments.subscription_service, 'get_users_collection', lambda: _Users(email=None))
+    push = AsyncMock()
+    monkeypatch.setattr(payments.push_service, 'send_push', push)
+
+    body, sig = _signed(_event())
+    result = await payments.stripe_webhook(_Request(body, {'Stripe-Signature': sig}))
+
+    assert result['status'] == 'granted'
+    push.assert_awaited_once()
+    assert push.await_args.args[0] == 'user-1'
+
+
 async def test_premium_confirmation_email_skipped_when_user_has_no_email_on_file(monkeypatch):
     subscription_data = {'amount_paid': PLAN.price_cents, 'currency': PLAN.currency, 'expiry_date': None}
     _wire(monkeypatch, grant=AsyncMock(return_value=(True, 'ok', subscription_data)))

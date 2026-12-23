@@ -64,3 +64,40 @@ async def test_failed_expiry_write_does_not_report_unbanned(monkeypatch):
     monkeypatch.setattr(ban_service, 'get_users_collection', lambda: collection)
     with pytest.raises(AutoReconnect):
         await ban_service.BanService.check_ban_status('synthetic-account')
+
+
+# --- ban_user push notification ----------------------------------------------
+
+async def test_ban_user_pushes_a_notification_to_a_registered_account(monkeypatch):
+    collection = SimpleNamespace(update_one=AsyncMock(return_value=SimpleNamespace(modified_count=1)))
+    monkeypatch.setattr(ban_service, 'get_users_collection', lambda: collection)
+    push = AsyncMock()
+    monkeypatch.setattr(ban_service.push_service, 'send_push', push)
+
+    result = await ban_service.BanService.ban_user('user-1', reason='spam', duration_hours=24)
+
+    assert result['ban_type'] == 'temporary'
+    push.assert_awaited_once()
+    assert push.await_args.args[0] == 'user-1'
+
+
+async def test_ban_user_does_not_push_for_a_guest(monkeypatch):
+    collection = SimpleNamespace(update_one=AsyncMock(return_value=SimpleNamespace(modified_count=1)))
+    monkeypatch.setattr(ban_service, 'get_guests_collection', lambda: collection)
+    push = AsyncMock()
+    monkeypatch.setattr(ban_service.push_service, 'send_push', push)
+
+    await ban_service.BanService.ban_user('guest-1', reason='spam', is_guest=True)
+
+    push.assert_not_awaited()
+
+
+async def test_ban_user_does_not_push_when_nothing_was_modified(monkeypatch):
+    collection = SimpleNamespace(update_one=AsyncMock(return_value=SimpleNamespace(modified_count=0)))
+    monkeypatch.setattr(ban_service, 'get_users_collection', lambda: collection)
+    push = AsyncMock()
+    monkeypatch.setattr(ban_service.push_service, 'send_push', push)
+
+    await ban_service.BanService.ban_user('user-1', reason='spam')
+
+    push.assert_not_awaited()
