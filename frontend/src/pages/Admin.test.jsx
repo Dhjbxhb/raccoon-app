@@ -11,7 +11,7 @@ jest.mock('@/components/admin/AdminActionLogs', () => ({ __esModule: true, defau
 const response = {
   ok: true,
   json: async () => ({
-    overview: {}, live: {}, today: {}, comparisons: {}, alerts: {},
+    overview: {}, live: {}, today: {}, comparisons: {}, alerts: {}, weekly: {}, monthly: {},
     users: [], reports: [], sessions: [], matches: [], countries: [], data: [],
     pagination: { page: 1, total: 0, pages: 1 },
   }),

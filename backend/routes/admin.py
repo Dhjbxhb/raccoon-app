@@ -107,6 +107,7 @@ async def get_dashboard_stats(admin = Depends(get_current_admin)):
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     yesterday_start = today_start - timedelta(days=1)
     week_start = today_start - timedelta(days=7)
+    month_start = today_start - timedelta(days=30)
     
     # User counts
     total_users = await users_collection.count_documents({})
@@ -178,6 +179,9 @@ async def get_dashboard_stats(admin = Depends(get_current_admin)):
     new_users_week = await users_collection.count_documents({
         'created_at': {'$gte': week_start.isoformat()}
     })
+    new_users_month = await users_collection.count_documents({
+        'created_at': {'$gte': month_start.isoformat()}
+    })
     
     # Premium stats
     premium_expiring_soon = await users_collection.count_documents({
@@ -230,6 +234,9 @@ async def get_dashboard_stats(admin = Depends(get_current_admin)):
         },
         'weekly': {
             'new_users': new_users_week
+        },
+        'monthly': {
+            'new_users': new_users_month
         },
         'alerts': {
             'pending_reports': pending_reports,

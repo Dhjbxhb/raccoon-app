@@ -12,6 +12,7 @@ import {
   History, CreditCard, DollarSign
 } from 'lucide-react';
 import AdminActionLogs from '@/components/admin/AdminActionLogs';
+import { getAge } from '@/utils/auth';
 import '@/styles/admin.css';
 
 const API_URL = process.env.REACT_APP_BACKEND_URL;
@@ -512,7 +513,9 @@ const Admin = () => {
       </div>
       <div className="text-right hidden md:block">
         <p className="text-sm text-gray-400">{userData.country || 'Unknown'}</p>
-        <p className="text-xs text-gray-600">{userData.gender || '-'}</p>
+        <p className="text-xs text-gray-600">
+          {userData.gender || '-'}{userData.date_of_birth ? ` • ${getAge(userData.date_of_birth)}` : ''}
+        </p>
       </div>
       <Eye size={18} className="text-gray-500" />
     </div>
@@ -804,6 +807,14 @@ const Admin = () => {
                               {dashboardStats.comparisons.signups_change >= 0 ? '+' : ''}{dashboardStats.comparisons.signups_change}%
                             </span>
                           </div>
+                        </div>
+                        <div className="flex items-center justify-between pt-3 mt-1 border-t border-white/5">
+                          <span className="text-gray-400">New Users (7d)</span>
+                          <span className="font-semibold">{dashboardStats.weekly.new_users}</span>
+                        </div>
+                        <div className="flex items-center justify-between">
+                          <span className="text-gray-400">New Users (30d)</span>
+                          <span className="font-semibold">{dashboardStats.monthly.new_users}</span>
                         </div>
                       </div>
                     </div>
@@ -1291,6 +1302,11 @@ const Admin = () => {
                     <span>{userDetails.user.gender || '-'}</span>
                   </div>
                   <div className="flex items-center gap-3 text-sm">
+                    <User size={16} className="text-gray-500" />
+                    <span className="text-gray-400">Age:</span>
+                    <span>{userDetails.user.date_of_birth ? getAge(userDetails.user.date_of_birth) : '-'}</span>
+                  </div>
+                  <div className="flex items-center gap-3 text-sm">
                     <Calendar size={16} className="text-gray-500" />
                     <span className="text-gray-400">Joined:</span>
                     <span>{userDetails.user.created_at ? new Date(userDetails.user.created_at).toLocaleDateString() : '-'}</span>
@@ -1301,6 +1317,11 @@ const Admin = () => {
                     <Clock size={16} className="text-gray-500" />
                     <span className="text-gray-400">Last Active:</span>
                     <span>{userDetails.user.last_active ? new Date(userDetails.user.last_active).toLocaleString() : '-'}</span>
+                  </div>
+                  <div className="flex items-center gap-3 text-sm">
+                    <Clock size={16} className="text-gray-500" />
+                    <span className="text-gray-400">Last Login:</span>
+                    <span>{userDetails.user.last_login ? new Date(userDetails.user.last_login).toLocaleString() : '-'}</span>
                   </div>
                   <div className="flex items-center gap-3 text-sm">
                     <Activity size={16} className="text-gray-500" />
