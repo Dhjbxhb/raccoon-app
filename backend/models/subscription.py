@@ -144,9 +144,12 @@ PREMIUM_PLANS: list[PlanDefinition] = [
         billing_period_days=7,
         features=[
             "Gender & country filters",
-            "Camera filters & effects",
             "Priority matching",
-            "No ads"
+            "No ads",
+            "Exclusive games access",
+            "Profile badges",
+            "Priority support",
+            "Early access to new features"
         ],
         sort_order=1,
         stripe_price_id=None  # Set when Stripe is configured
@@ -160,11 +163,12 @@ PREMIUM_PLANS: list[PlanDefinition] = [
         billing_period_days=30,
         features=[
             "Gender & country filters",
-            "Camera filters & effects",
             "Priority matching",
             "No ads",
             "Exclusive games access",
-            "Profile badges"
+            "Profile badges",
+            "Priority support",
+            "Early access to new features"
         ],
         sort_order=2,
         badge="Most Popular",
@@ -179,7 +183,11 @@ PREMIUM_PLANS: list[PlanDefinition] = [
         price_cents=2499,  # $24.99
         billing_period_days=90,
         features=[
-            "All Monthly features",
+            "Gender & country filters",
+            "Priority matching",
+            "No ads",
+            "Exclusive games access",
+            "Profile badges",
             "Priority support",
             "Early access to new features"
         ],

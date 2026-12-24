@@ -2,7 +2,7 @@ import asyncio
 from threading import Event
 
 from anyio import CapacityLimiter, to_thread
-from fastapi import APIRouter, HTTPException, status, Depends, Request
+from fastapi import APIRouter, HTTPException, status, Depends, Request, BackgroundTasks
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, EmailStr
 from pymongo.errors import PyMongoError
@@ -46,6 +46,20 @@ import logging
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
+
+
+async def _run_background_email(coro, failure_log_message: str) -> None:
+    """Await an already-scheduled email-send coroutine as a background task.
+
+    The real send functions never raise (they catch provider errors
+    internally), but this still must not let an unexpected failure surface
+    after the response has already gone out - there's no request left to
+    carry an error back to.
+    """
+    try:
+        await coro
+    except Exception:
+        logger.warning(failure_log_message)
 
 class SignupRequest(BaseModel):
     email: EmailStr
@@ -100,7 +114,7 @@ class AuthResponse(BaseModel):
     user: UserResponse | GuestResponse
 
 @router.post("/signup", response_model=AuthResponse)
-async def signup(data: SignupRequest, request: Request):
+async def signup(data: SignupRequest, request: Request, background_tasks: BackgroundTasks):
     """Register new user"""
     users = get_users_collection()
     
@@ -238,13 +252,19 @@ async def signup(data: SignupRequest, request: Request):
     
     await users.insert_one(user_dict)
 
-    # Send email verification code (best-effort - must never block signup)
+    # Send email verification code (best-effort - must never block signup).
+    # The send itself runs after the response goes out, so a slow email
+    # provider never adds to the signup request's latency.
     try:
         raw_code = await _issue_challenge(
             users, user_dict, "email_verification", EMAIL_VERIFICATION_CODE_TTL_MINUTES,
         )
         if raw_code is not None:
-            await send_verification_email(data.email, raw_code)
+            background_tasks.add_task(
+                _run_background_email,
+                send_verification_email(data.email, raw_code),
+                "Signup email verification failed (verification_error)",
+            )
     except Exception:
         logger.warning("Signup email verification failed (verification_error)")
 
@@ -620,7 +640,7 @@ async def _check_reset_code(user: dict | None, code: str) -> None:
         raise _invalid_reset_code()
 
 @router.post("/forgot-password")
-async def forgot_password(data: ForgotPasswordRequest):
+async def forgot_password(data: ForgotPasswordRequest, background_tasks: BackgroundTasks):
     """Request a password reset code by email.
 
     Always returns the same generic response whether or not the email is
@@ -642,7 +662,13 @@ async def forgot_password(data: ForgotPasswordRequest):
         return _challenge_db_error()
 
     if raw_code is not None:
-        await send_password_reset_email(data.email, raw_code)
+        # Sent after the response goes out, so a slow email provider never
+        # adds to this request's latency.
+        background_tasks.add_task(
+            _run_background_email,
+            send_password_reset_email(data.email, raw_code),
+            "Forgot-password email send failed (unexpected_error)",
+        )
     return generic_response
 
 @router.post("/verify-reset-code")
@@ -771,7 +797,7 @@ async def verify_email(data: VerifyEmailRequest, request: Request):
     raise invalid_code_error()
 
 @router.post("/resend-verification-email")
-async def resend_verification_email(request: Request):
+async def resend_verification_email(request: Request, background_tasks: BackgroundTasks):
     """Resend the verification code for the currently authenticated user."""
     try:
         payload = await verify_token(request)
@@ -795,7 +821,13 @@ async def resend_verification_email(request: Request):
         return _challenge_db_error()
 
     if raw_code is not None:
-        await send_verification_email(user['email'], raw_code)
+        # Sent after the response goes out, so a slow email provider never
+        # adds to this request's latency.
+        background_tasks.add_task(
+            _run_background_email,
+            send_verification_email(user['email'], raw_code),
+            "Resend-verification email send failed (unexpected_error)",
+        )
 
     return {"message": "Verification code sent"}
 
