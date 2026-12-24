@@ -776,16 +776,13 @@ const Match = () => {
         />
 
         <div className="relative z-10 flex-1 flex flex-col items-center justify-center px-4">
-          <div className="w-32 h-32 mx-auto mb-8 rounded-full overflow-hidden bg-[#7c3aed]/20 animate-pulse">
-            <img 
-              src="https://customer-assets.emergentagent.com/job_realtime-raccoon/artifacts/818jgnvw_Screenshot%202026-03-22%20at%202.50.16%E2%80%AFPM.png"
-              alt="Raccoon" 
-              className="w-full h-full object-cover scale-150" 
-              loading="lazy"
-              decoding="async"
-              style={{ objectPosition: 'center 30%' }}
-            />
-          </div>
+          <img
+            src="/assets/raccoon-mascot-sticker.png"
+            alt="Raccoon mascot"
+            className="w-56 sm:w-64 md:w-72 h-auto mx-auto mb-8 animate-pulse"
+            loading="lazy"
+            decoding="async"
+          />
           <h2 className="text-2xl font-bold mb-2 text-white">
             {isSkipping ? 'Skipping...' : 'Finding a Match'}
           </h2>
