@@ -1012,7 +1012,7 @@ async def google_auth(data: GoogleAuthRequest, request: Request):
 
         user_response = UserResponse(
             user_id=existing_user['user_id'],
-            email=existing_user.get('email', ''),
+            email=existing_user.get('email') or '',
             username=existing_user['username'],
             country=existing_user.get('country', country_info['country']),
             country_code=existing_user.get('country_code', country_info['countryCode']),
@@ -1052,9 +1052,6 @@ async def google_auth(data: GoogleAuthRequest, request: Request):
     new_user = {
         "user_id": user_id,
         "firebase_uid": data.uid,
-        # Store None (not "") when absent - the users collection has a sparse
-        # unique index on email, and multiple "" values would collide on it.
-        "email": data.email or None,
         "username": username,
         "password_hash": "",
         "country": country_info['country'],
@@ -1092,9 +1089,14 @@ async def google_auth(data: GoogleAuthRequest, request: Request):
         "updated_at": now.isoformat(),
         "last_active": now.isoformat()
     }
-    
+    # Omit the key entirely when there's no email - the users collection has a
+    # sparse unique index on email, which only skips documents where the field
+    # is missing, not documents that explicitly store null.
+    if data.email:
+        new_user["email"] = data.email
+
     await users.insert_one(new_user)
-    
+
     logger.info(f"New Google user created successfully: {username} ({user_id})")
     
     token = AuthService.create_token(user_id)
@@ -1268,7 +1270,7 @@ async def social_auth(data: SocialAuthRequest, request: Request):
 
         user_response = UserResponse(
             user_id=existing_user['user_id'],
-            email=existing_user.get('email', ''),
+            email=existing_user.get('email') or '',
             username=existing_user['username'],
             country=existing_user.get('country', country_info['country']),
             country_code=existing_user.get('country_code', country_info['countryCode']),
@@ -1308,9 +1310,6 @@ async def social_auth(data: SocialAuthRequest, request: Request):
     new_user = {
         "user_id": user_id,
         "firebase_uid": data.uid,
-        # Store None (not "") when absent - the users collection has a sparse
-        # unique index on email, and multiple "" values would collide on it.
-        "email": data.email or None,
         "phone_number": data.phoneNumber or None,
         "phone_verified": bool(data.phoneNumber),
         "username": username,
@@ -1351,9 +1350,14 @@ async def social_auth(data: SocialAuthRequest, request: Request):
         "updated_at": now.isoformat(),
         "last_active": now.isoformat()
     }
+    # Omit the key entirely when there's no email - the users collection has a
+    # sparse unique index on email, which only skips documents where the field
+    # is missing, not documents that explicitly store null.
+    if data.email:
+        new_user["email"] = data.email
 
     await users.insert_one(new_user)
-    
+
     logger.info(f"New Google user created: {username} ({user_id}) - Provider: {data.provider}")
     
     token = AuthService.create_token(user_id)

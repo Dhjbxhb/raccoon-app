@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { ArrowRight, ArrowLeft } from 'lucide-react';
 import OTPInput from './OTPInput';
@@ -8,6 +8,7 @@ import { sendPhoneOTP } from '@/services/firebase.service';
 import { detectDefaultCountry } from '@/data/countries';
 
 const PHONE_REGEX = /^\+[1-9]\d{7,14}$/;
+const RESEND_COOLDOWN_SECONDS = 30;
 
 // Build an E.164 number from a selected country + the local part the user typed
 // (drop non-digits and a leading local-trunk zero, e.g. UK/NG "07..." -> "7...").
@@ -29,25 +30,36 @@ const PhoneAuthSection = ({ onVerified, disabled }) => {
   const [code, setCode] = useState('');
   const [sending, setSending] = useState(false);
   const [verifying, setVerifying] = useState(false);
+  const [resending, setResending] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
   const [error, setError] = useState('');
   const confirmationRef = useRef(null);
   const recaptchaContainerId = useRef(`recaptcha-container-${Math.random().toString(36).slice(2)}`).current;
 
   const fullPhone = buildE164(country, localNumber);
 
-  const handleSendCode = async () => {
-    if (sending || disabled) return;
+  // Tick the resend cooldown down to 0 once a second while it's active.
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [resendCooldown]);
+
+  const sendCode = async ({ isResend } = {}) => {
     if (!PHONE_REGEX.test(fullPhone)) {
       setError('Enter a valid phone number for the selected country');
       return;
     }
 
     setError('');
-    setSending(true);
+    isResend ? setResending(true) : setSending(true);
     try {
       confirmationRef.current = await sendPhoneOTP(fullPhone, recaptchaContainerId);
       setStep('otp');
-      toast.success('Verification code sent!');
+      setResendCooldown(RESEND_COOLDOWN_SECONDS);
+      toast.success(isResend ? 'Code resent!' : 'Verification code sent!');
     } catch (err) {
       // Keep the real Firebase error visible - it's the quickest way to tell a
       // config problem (billing / provider disabled) from a bad number.
@@ -69,8 +81,18 @@ const PhoneAuthSection = ({ onVerified, disabled }) => {
         setError(err?.message || 'Could not send the code. Please try again.');
       }
     } finally {
-      setSending(false);
+      isResend ? setResending(false) : setSending(false);
     }
+  };
+
+  const handleSendCode = () => {
+    if (sending || disabled) return;
+    return sendCode({ isResend: false });
+  };
+
+  const handleResendCode = () => {
+    if (resending || resendCooldown > 0 || disabled) return;
+    return sendCode({ isResend: true });
   };
 
   const handleVerifyCode = async () => {
@@ -101,6 +123,7 @@ const PhoneAuthSection = ({ onVerified, disabled }) => {
     setStep('phone');
     setCode('');
     setError('');
+    setResendCooldown(0);
   };
 
   return (
@@ -161,6 +184,21 @@ const PhoneAuthSection = ({ onVerified, disabled }) => {
             Verify & Continue
             <ArrowRight size={18} />
           </AuthButton>
+
+          <button
+            type="button"
+            onClick={handleResendCode}
+            disabled={disabled || resending || verifying || resendCooldown > 0}
+            data-testid="resend-otp-button"
+            className="w-full text-center text-sm text-gray-400 hover:text-white transition-colors disabled:opacity-50 disabled:hover:text-gray-400"
+            style={{ fontFamily: 'Manrope, sans-serif' }}
+          >
+            {resending
+              ? 'Resending…'
+              : resendCooldown > 0
+                ? `Resend code in ${resendCooldown}s`
+                : "Didn't get a code? Resend"}
+          </button>
 
           <button
             type="button"
