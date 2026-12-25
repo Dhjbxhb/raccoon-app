@@ -98,6 +98,35 @@ async def test_auth_routes_persist_and_return_geolocation(auth_app, monkeypatch,
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+@pytest.mark.parametrize('username', [None, '', '   '])
+async def test_signup_without_a_username_assigns_a_random_default(auth_app, monkeypatch, username):
+    """Display name is optional at signup (PDF 3.3): omitting it, or sending
+    blank/whitespace, must still succeed and assign a random default rather
+    than requiring one."""
+    app, accounts, auth = auth_app
+
+    def provider(request):
+        return httpx.Response(200, json={'country_name': 'France', 'country_code': 'fr'})
+
+    stub_providers(monkeypatch, provider)
+    payload = {**SIGNUP_REQUEST}
+    if username is None:
+        del payload['username']
+    else:
+        payload['username'] = username
+
+    async with client_for(app) as client:
+        response = await client.post('/api/auth/signup', json=payload)
+
+    assert response.status_code == 200
+    body = response.json()
+    stored = accounts.insert_one.await_args.args[0]
+    assert stored['username'].startswith('User') and stored['username'] != 'SyntheticUser'
+    assert body['user']['username'] == stored['username']
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 @pytest.mark.parametrize(('scenario', 'expected', 'hosts'), [
     ('primary-unavailable', FRANCE, ['ipapi.co', 'ipwho.is']),
     ('timeout', FRANCE, ['ipapi.co', 'ipwho.is']),

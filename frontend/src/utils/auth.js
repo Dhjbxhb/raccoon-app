@@ -40,10 +40,12 @@ export const validatePasswordMatch = (password, confirmPassword) => {
   return { valid: true, error: null };
 };
 
-// Username validation
+// Username validation. Optional at signup (PDF 3.3): an empty value is
+// valid and a random default is assigned server-side. Only format/length
+// are checked once the user actually types something.
 export const validateUsername = (username) => {
   if (!username) {
-    return { valid: false, error: 'Username is required' };
+    return { valid: true, error: null };
   }
   if (username.length < 3) {
     return { valid: false, error: 'Username must be at least 3 characters' };

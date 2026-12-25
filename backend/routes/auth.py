@@ -63,7 +63,7 @@ async def _run_background_email(coro, failure_log_message: str) -> None:
 
 class SignupRequest(BaseModel):
     email: EmailStr
-    username: str
+    username: str | None = None
     password: str
     gender: str
     date_of_birth: str
@@ -140,14 +140,6 @@ async def signup(data: SignupRequest, request: Request, background_tasks: Backgr
             detail=message
         )
     
-    # Validate username
-    is_valid, message = validate_username(data.username)
-    if not is_valid:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=message
-        )
-
     data.email = _normalize_email(data.email)
 
     # Check if email exists
@@ -157,15 +149,30 @@ async def signup(data: SignupRequest, request: Request, background_tasks: Backgr
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Email already registered"
         )
-    
-    # Check if username exists
-    existing_username = await users.find_one({"username": data.username}, {"_id": 0})
-    if existing_username:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Username already taken"
-        )
-    
+
+    # Display name is optional (PDF 3.3): validate and check uniqueness only
+    # when the user actually provided one. Otherwise assign a random default,
+    # matching the pattern already used for Google and guest accounts.
+    stripped_username = (data.username or "").strip()
+    if stripped_username:
+        is_valid, message = validate_username(stripped_username)
+        if not is_valid:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=message
+            )
+        existing_username = await users.find_one({"username": stripped_username}, {"_id": 0})
+        if existing_username:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Username already taken"
+            )
+        username = stripped_username
+    else:
+        username = f"User{random.randint(1000, 9999)}"
+        while await users.find_one({"username": username}, {"_id": 0}):
+            username = f"User{random.randint(1000, 9999)}"
+
     # Validate gender
     if data.gender.lower() not in ['male', 'female', 'any']:
         raise HTTPException(
@@ -202,7 +209,7 @@ async def signup(data: SignupRequest, request: Request, background_tasks: Backgr
     user_dict = {
         "user_id": user_id,
         "email": data.email,
-        "username": data.username,
+        "username": username,
         "password_hash": password_hash,
         "login_method": "email",
         "gender": data.gender.lower(),
@@ -273,7 +280,7 @@ async def signup(data: SignupRequest, request: Request, background_tasks: Backgr
     user_response = UserResponse(
         user_id=user_id,
         email=data.email,
-        username=data.username,
+        username=username,
         country=country_info['country'],
         country_code=country_info['countryCode'],
         country_flag=country_info['flag'],

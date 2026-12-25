@@ -415,13 +415,12 @@ const Signup = () => {
           {authMethod === 'email' ? (
             <form onSubmit={handleSubmit} className="space-y-4">
               <AuthInput
-                label="Username"
+                label="Username (optional)"
                 icon={User}
                 type="text"
                 value={formData.username}
                 onChange={(e) => handleFieldChange('username', e.target.value)}
-                placeholder="Choose a username"
-                required
+                placeholder="Choose a username, or skip for a random one"
                 autoComplete="username"
                 testId="signup-username-input"
                 error={errors.username}

@@ -35,62 +35,15 @@ async def apple_login(data: AppleAuthRequest):
     )
 
 # ============================================
-# PHONE NUMBER LOGIN - Structure Ready
-# ============================================
-
-class PhoneRequestOTPRequest(BaseModel):
-    phone_number: str  # E.164 format: +1234567890
-
-class PhoneRequestOTPResponse(BaseModel):
-    success: bool
-    message: str
-
-@router.post("/phone/request-otp", response_model=PhoneRequestOTPResponse)
-async def request_phone_otp(data: PhoneRequestOTPRequest):
-    """
-    Request OTP for Phone Login - STRUCTURE READY
-    
-    To activate:
-    1. Sign up for SMS provider (Twilio, AWS SNS, etc.)
-    2. Add SMS provider credentials to backend/.env
-    3. Install: pip install twilio (or relevant SMS library)
-    4. Generate 6-digit OTP
-    5. Store OTP in Redis/DB with expiry (5 minutes)
-    6. Send SMS to phone number
-    7. Return success response
-    """
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Phone login not configured. Please add SMS provider credentials."
-    )
-
-class PhoneVerifyOTPRequest(BaseModel):
-    phone_number: str
-    otp: str  # 6-digit code
-
-class PhoneVerifyOTPResponse(BaseModel):
-    token: str
-    user: dict
-
-@router.post("/phone/verify-otp", response_model=PhoneVerifyOTPResponse)
-async def verify_phone_otp(data: PhoneVerifyOTPRequest):
-    """
-    Verify OTP and Login - STRUCTURE READY
-    
-    To activate:
-    1. Verify OTP matches stored OTP for phone number
-    2. Check OTP hasn't expired
-    3. Create new user or login existing user
-    4. Generate JWT token
-    5. Return token and user data
-    """
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Phone login not configured. Please add SMS provider credentials."
-    )
-
-# ============================================
 # STATUS CHECK - Shows which methods are ready
+#
+# Phone Number / OTP login is live via Firebase Phone Auth: the frontend's
+# PhoneAuthSection.jsx verifies the number with the Firebase client SDK, then
+# hands the verified ID token to POST /auth/social (provider="phone"), which
+# verifies it server-side. The old /phone/request-otp and /phone/verify-otp
+# stub endpoints that used to live here were a separate, never-activated SMS
+# flow that always returned 501 and was never called by the frontend; they
+# were removed so this status check doesn't misreport phone as unavailable.
 # ============================================
 
 @router.get("/methods")
@@ -117,8 +70,7 @@ async def get_auth_methods():
             "requires": "Apple Developer account credentials"
         },
         "phone": {
-            "available": False,
-            "name": "Phone Number (OTP)",
-            "requires": "SMS provider credentials (Twilio, etc.)"
+            "available": True,
+            "name": "Phone Number (OTP)"
         }
     }
