@@ -40,7 +40,8 @@ const Terms = () => {
 
               <h2 className="text-2xl font-bold mb-4" style={{ fontFamily: 'Outfit, sans-serif' }}>1. Acceptance of Terms</h2>
               <p className="text-gray-300 mb-6 leading-relaxed" style={{ fontFamily: 'Manrope, sans-serif' }}>
-                By accessing or using Raccoon App ("the Service"), you agree to be bound by these Terms of Service. 
+                Raccoon App is a social platform for random video chat, interactive games, and entertainment with other users.
+                By accessing or using Raccoon App ("the Service"), you agree to be bound by these Terms of Service.
                 If you do not agree to these terms, you may not use the Service. The Service is operated by Raccoon App 
                 and is intended for users who are at least 18 years of age.
               </p>

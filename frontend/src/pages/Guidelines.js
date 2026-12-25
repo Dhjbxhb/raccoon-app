@@ -37,8 +37,8 @@ const Guidelines = () => {
               {/* Intro */}
               <div className="mb-10 p-6 bg-[#7c3aed]/10 border border-[#7c3aed]/30 rounded-2xl">
                 <p className="text-lg text-gray-200 leading-relaxed" style={{ fontFamily: 'Manrope, sans-serif' }}>
-                  Raccoon App is a community built on respect, safety, and genuine connections. 
-                  These guidelines help ensure everyone has a positive experience. 
+                  Raccoon App is a community built around social video chat, games, and genuine connections —
+                  all grounded in respect and safety. These guidelines help ensure everyone has a positive experience.
                   <strong className="text-white"> Violations will result in warnings, temporary bans, or permanent account termination.</strong>
                 </p>
               </div>
@@ -164,8 +164,23 @@ const Guidelines = () => {
                       <div>
                         <h3 className="font-bold mb-1" style={{ fontFamily: 'Outfit, sans-serif' }}>No Minors</h3>
                         <p className="text-gray-400 text-sm" style={{ fontFamily: 'Manrope, sans-serif' }}>
-                          This platform is strictly 18+. Anyone under 18 or any content involving minors will be immediately 
+                          This platform is strictly 18+. Anyone under 18 or any content involving minors will be immediately
                           reported to authorities.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="p-4 bg-red-500/10 border border-red-500/20 rounded-xl">
+                    <div className="flex items-start gap-3">
+                      <AlertTriangle className="text-red-400 mt-1" size={20} />
+                      <div>
+                        <h3 className="font-bold mb-1" style={{ fontFamily: 'Outfit, sans-serif' }}>No Unauthorized Recording</h3>
+                        <p className="text-gray-400 text-sm" style={{ fontFamily: 'Manrope, sans-serif' }}>
+                          Don't record, screenshot, or share video or audio of another user without their consent.
+                          Recording and screenshot laws vary by country and region, so you are responsible for following
+                          the laws that apply to you — Raccoon App does not represent that recording another user is
+                          lawful wherever you are.
                         </p>
                       </div>
                     </div>

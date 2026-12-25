@@ -139,14 +139,15 @@ const Landing = () => {
               className="text-base sm:text-lg md:text-xl font-semibold text-gray-300 mb-2"
               style={{ fontFamily: 'Outfit, sans-serif' }}
             >
-              Random Video Chat – Talk to Strangers Online
+              Random Video Chat, Games & Entertainment
             </h2>
-            <p 
+            <p
               className="text-xs sm:text-sm text-gray-500 leading-relaxed"
               style={{ fontFamily: 'Manrope, sans-serif' }}
             >
-              Raccoon App is a random video chat platform where you can talk to strangers instantly. 
-              If you are looking for an Omegle alternative, this is a fast and simple way to meet new people online.
+              Raccoon App is a social random video chat platform with games and entertainment built in.
+              Meet new people instantly, then play live games together like UNO, Drawing & Guessing and Raccoon Feud.
+              If you are looking for an Omegle alternative with more to do, Raccoon is a fun, safe way to connect.
             </p>
           </div>
           
@@ -161,7 +162,7 @@ const Landing = () => {
             <Link to="/refund" className="hover:text-gray-400 transition-colors">Refund</Link>
           </div>
           <p className="text-xs text-gray-700 text-center" style={{ fontFamily: 'Manrope, sans-serif' }}>
-            18+ only • Video chat with strangers
+            18+ only • Video chat, games & entertainment
           </p>
         </div>
       </div>
