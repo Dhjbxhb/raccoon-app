@@ -177,6 +177,49 @@ async def test_socket_disconnect_does_not_overwrite_admin_finalization(monkeypat
         assert await ctx.logs.count_documents({'target_id': session_id}) == 1
 
 
+async def test_admin_ban_disconnects_live_socket_immediately(monkeypatch):
+    async with fixture(monkeypatch) as ctx:
+        monkeypatch.setattr(ban_service, 'get_users_collection', lambda: ctx.accounts)
+        member, guest = await connect_pair(ctx)
+        session_id = await start_match(ctx, member, guest)
+
+        response = await ctx.http.post(
+            f'/api/admin/users/{MEMBER}/ban',
+            json={'is_banned': True, 'reason': 'test violation'},
+            headers=headers(ctx.auth.create_token(ADMIN)),
+        )
+        assert response.status_code == 200
+
+        notice = await member.receive('user_banned')
+        assert notice['reason'] == 'test violation'
+        assert notice['expires_at'] is None
+
+        await asyncio.wait_for(member.closed.wait(), 3)
+        assert not member.client.connected
+
+        for event, payload in (
+            ('session_ended', {'reason': 'partner_disconnected', 'success': True, 'can_rejoin': True}),
+            ('partner_disconnected', {'reason': 'partner_disconnected'}),
+        ):
+            assert await guest.receive(event) == payload
+
+        row = await ctx.sessions.find_one({'session_id': session_id})
+        assert row['end_reason'] == 'disconnected'
+        assert (await ctx.accounts.find_one({'user_id': MEMBER})).get('is_banned') is True
+
+
+async def test_admin_ban_is_a_no_op_for_an_offline_user(monkeypatch):
+    async with fixture(monkeypatch) as ctx:
+        monkeypatch.setattr(ban_service, 'get_users_collection', lambda: ctx.accounts)
+        response = await ctx.http.post(
+            f'/api/admin/users/{MEMBER}/ban',
+            json={'is_banned': True, 'reason': 'offline ban'},
+            headers=headers(ctx.auth.create_token(ADMIN)),
+        )
+        assert response.status_code == 200
+        assert (await ctx.accounts.find_one({'user_id': MEMBER})).get('is_banned') is True
+
+
 async def test_real_database_ban_expiry_preserves_concurrent_permanent_ban(monkeypatch):
     async with fixture(monkeypatch) as ctx:
         now = datetime.now(timezone.utc)

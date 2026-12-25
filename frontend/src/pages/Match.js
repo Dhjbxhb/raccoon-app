@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSocket } from '@/contexts/SocketContext';
 import { useRoomLobby } from '@/contexts/RoomLobbyContext';
+import { useOrientationRequirement } from '@/contexts/OrientationContext';
 import { useMatching } from '@/hooks/useMatching';
 import { useChat } from '@/hooks/useChat';
 import { useWebRTC } from '@/hooks/useWebRTC';
@@ -119,7 +120,17 @@ const Match = () => {
   const showUno = activeGame === 'uno';
   const showDraw = activeGame === 'draw';
   const isGameActive = activeGame !== null;
-  
+
+  // Drawing & Guessing is landscape-only on mobile; every other Raccoon screen,
+  // including the rest of Match, is portrait-only. Restore portrait whenever
+  // Drawing isn't the active game, and on unmount so leaving mid-game can't
+  // leave another page stuck requiring landscape.
+  const { setRequirement } = useOrientationRequirement();
+  useEffect(() => {
+    setRequirement(showDraw ? 'landscape' : 'portrait');
+  }, [showDraw, setRequirement]);
+  useEffect(() => () => setRequirement('portrait'), [setRequirement]);
+
   // Session duration tracking
   const [sessionDuration, setSessionDuration] = useState(0);
   const sessionStartRef = useRef(null);

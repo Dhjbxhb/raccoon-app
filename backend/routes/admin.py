@@ -413,7 +413,13 @@ async def ban_user(user_id: str, data: BanUpdate, request: Request, admin = Depe
             banned_by=admin['user_id'],
             is_guest=is_guest
         )
-        
+
+        # Apply the ban immediately to a live session, instead of only
+        # blocking the user's next authenticate/join_queue call.
+        force_ban_disconnect = getattr(request.app.state, 'force_ban_disconnect', None)
+        if force_ban_disconnect is not None:
+            await force_ban_disconnect(user_id, is_guest, data.reason, result.get('expires_at'))
+
         # Determine action type for audit log
         action_type = AdminActionType.TEMP_BAN_USER if data.duration_hours else AdminActionType.BAN_USER
         

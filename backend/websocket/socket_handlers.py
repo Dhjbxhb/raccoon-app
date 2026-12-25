@@ -26,7 +26,7 @@ from typing import Callable
 from bson import ObjectId
 from pymongo.results import UpdateResult
 from services.matching_service import matching_queue
-from services.auth_service import AuthService, token_is_current, token_issued_at
+from services.auth_service import AuthService, token_is_current, token_issued_at, new_revocation_cutoff
 from services.ban_service import ban_service
 from services.premium_service import premium_service
 from services.stats_service import stats_service
@@ -900,6 +900,24 @@ async def register_socket_handlers(
             logger.warning('Revoked socket transport disconnect failed (%s)', type(exc).__name__)
         finally:
             await disconnect_owner(owner)
+
+    async def force_ban_disconnect(user_id: str, is_guest: bool, reason: str | None, expires_at: str | None):
+        """Immediately disconnect a user's live socket when an admin bans them,
+        instead of only blocking their next authenticate/join_queue call.
+        Reuses revoke_socket_tokens so the normal disconnect_owner cleanup runs:
+        any active match/game session ends and the partner is notified, same
+        as any other disconnect."""
+        owner = active_user_sockets.get(user_id)
+        if owner is None or owner.is_guest != is_guest or owner.revoked:
+            return
+        try:
+            await sio.emit('user_banned', {
+                'reason': reason or 'Your account has been banned',
+                'expires_at': expires_at,
+            }, room=owner.sid)
+        except Exception as exc:
+            logger.warning('Ban notice emit failed (%s)', type(exc).__name__)
+        await revoke_socket_tokens(user_id, is_guest, new_revocation_cutoff())
 
     # ============================================
     # AUTHENTICATION
@@ -3633,4 +3651,4 @@ async def register_socket_handlers(
         if player2_socket:
             await sio.emit('draw_game_ended', game_end_data, room=player2_socket)
 
-    return drain_realtime_writes, revoke_socket_tokens, force_end_match
+    return drain_realtime_writes, revoke_socket_tokens, force_end_match, force_ban_disconnect

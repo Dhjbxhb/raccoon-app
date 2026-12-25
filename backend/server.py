@@ -148,7 +148,7 @@ async def lifespan(app):
 
         realtime_enabled = os.getenv("REALTIME_PERFORMANCE_MONITORING_ENABLED", "").strip().lower() == "true"
         observer = monitor.observe_realtime if monitor is not None and realtime_enabled else None
-        drain_realtime_writes, app.state.revoke_socket_tokens, app.state.force_end_match = await register_socket_handlers(
+        drain_realtime_writes, app.state.revoke_socket_tokens, app.state.force_end_match, app.state.force_ban_disconnect = await register_socket_handlers(
             sio, observe_realtime=observer, accepting_traffic=lambda: app.state.accepting_traffic,
         )
         logger.info("Socket.IO handlers registered")
@@ -181,6 +181,7 @@ async def lifespan(app):
                 finally:
                     app.state.revoke_socket_tokens = None
                     app.state.force_end_match = None
+                    app.state.force_ban_disconnect = None
     finally:
         await DatabaseService.close_db()
         if monitor is not None:

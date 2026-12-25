@@ -95,7 +95,7 @@ def app_server(monkeypatch):
 
     monkeypatch.setattr(firebase_service, "init_firebase", Mock())
     monkeypatch.setattr(socket_handlers, "register_socket_handlers", AsyncMock(
-        return_value=(AsyncMock(), AsyncMock(), AsyncMock())
+        return_value=(AsyncMock(), AsyncMock(), AsyncMock(), AsyncMock())
     ))
     monkeypatch.setattr(server.sio, "shutdown", AsyncMock())
     return server

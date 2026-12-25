@@ -3,6 +3,8 @@ import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from '@/contexts/AuthContext';
 import { SocketProvider } from '@/contexts/SocketContext';
 import { RoomLobbyProvider } from '@/contexts/RoomLobbyContext';
+import { OrientationProvider } from '@/contexts/OrientationContext';
+import OrientationGate from '@/components/OrientationGate';
 import { Toaster } from 'sonner';
 import '@/App.css';
 
@@ -297,8 +299,12 @@ function App() {
         <SocketProvider>
           <RoomLobbyProvider>
             <BrowserRouter>
-              <AppRoutes />
-              <Toaster 
+              <OrientationProvider>
+                <OrientationGate>
+                  <AppRoutes />
+                </OrientationGate>
+              </OrientationProvider>
+              <Toaster
                 position="top-right"
                 toastOptions={{
                   style: {

@@ -101,7 +101,7 @@ async def test_sampler_observes_blocked_loop_and_stops_on_shutdown(
     monkeypatch.setattr(server_module.sio, "shutdown", AsyncMock())
     monkeypatch.setattr(firebase_service, "init_firebase", Mock())
     monkeypatch.setattr(socket_handlers, "register_socket_handlers", AsyncMock(
-        return_value=(AsyncMock(), AsyncMock(), AsyncMock())
+        return_value=(AsyncMock(), AsyncMock(), AsyncMock(), AsyncMock())
     ))
     app = server_module.app.other_asgi_app
     observed = asyncio.Event()

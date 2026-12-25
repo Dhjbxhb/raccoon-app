@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSocket } from '@/contexts/SocketContext';
 import { useRoomLobby } from '@/contexts/RoomLobbyContext';
+import { useOrientationRequirement } from '@/contexts/OrientationContext';
 import { toast } from 'sonner';
 import { 
   Copy, Users, Play, LogOut, Crown, 
@@ -32,6 +33,15 @@ const PrivateRoom = () => {
     resetRoomGameState,
   } = useRoomLobby();
   
+  // Drawing & Guessing is landscape-only on mobile; the rest of Private Rooms
+  // is portrait-only, same rule as Match.
+  const { setRequirement } = useOrientationRequirement();
+  const isDrawActive = roomGameState.activeGame === 'draw';
+  useEffect(() => {
+    setRequirement(isDrawActive ? 'landscape' : 'portrait');
+  }, [isDrawActive, setRequirement]);
+  useEffect(() => () => setRequirement('portrait'), [setRequirement]);
+
   const [mode, setMode] = useState('menu'); // menu, create, join, room
   const [joinCode, setJoinCode] = useState('');
   const [room, setRoom] = useState(null);
